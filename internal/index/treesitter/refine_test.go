@@ -208,6 +208,44 @@ func Target() {}
 	}
 }
 
+func TestRefineBoundaries_GoMethodScopeAndSignature(t *testing.T) {
+	dir := t.TempDir()
+	rel := "handler.go"
+	src := `package main
+
+type Handler struct{}
+
+func (h *Handler) HandleCharge(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	_ = w
+	_ = r
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	symbols := []store.SymbolRecord{
+		{Name: "HandleCharge", FilePath: rel, Kind: "function", StartLine: 5, EndLine: 5},
+	}
+	refined, err := treesitter.RefineBoundaries(dir, symbols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sym := refined[0]
+	if sym.Scope != "Handler" {
+		t.Fatalf("scope = %q, want Handler", sym.Scope)
+	}
+	if !containsAll(sym.Signature, "func", "HandleCharge", "http.ResponseWriter") {
+		t.Fatalf("signature = %q", sym.Signature)
+	}
+	if containsAll(sym.Signature, "_ = w") || contains(sym.Signature, "{") {
+		t.Fatalf("signature leaked body: %q", sym.Signature)
+	}
+}
+
 func TestEnabled(t *testing.T) {
 	if !treesitter.Enabled() {
 		t.Fatal("Expected Enabled() true with treesitter build tag")

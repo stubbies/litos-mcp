@@ -82,7 +82,7 @@ func ensureIndexCapabilities(ctx context.Context, repoRoot string, st *store.Sto
 	if !st.Rebuilt() && !mismatch {
 		return nil
 	}
-	if _, err := index.Reindex(ctx, repoRoot, st, ext); err != nil {
+	if _, err := index.ReindexForce(ctx, repoRoot, st, ext); err != nil {
 		return fmt.Errorf("capability reindex: %w", err)
 	}
 	return nil

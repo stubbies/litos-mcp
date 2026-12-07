@@ -28,12 +28,16 @@ func freshFixtureTreesitter(t *testing.T) (string, *store.Store, testutil.Golden
 
 func TestReadSymbol_ProcessPaymentIsolation(t *testing.T) {
 	root, st, _ := freshFixtureTreesitter(t)
-	rec, err := st.GetSymbolByID("src/billing/billing.go#function#ProcessPayment#56")
+	rec, err := st.GetSymbolByID("src/billing/billing.go#function#ProcessPayment")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rec.StartByte < 0 || rec.EndByte <= rec.StartByte {
 		t.Fatalf("expected byte boundaries on ProcessPayment, got start=%d end=%d", rec.StartByte, rec.EndByte)
+	}
+	// Legacy start_line ID still resolves after indexing.
+	if _, err := st.GetSymbolByID("src/billing/billing.go#function#ProcessPayment#56"); err != nil {
+		t.Fatalf("legacy symbol_id: %v", err)
 	}
 
 	r := testutil.NewReader(t, root)
@@ -110,7 +114,7 @@ func TestMetrics_TreesitterRefineLatency(t *testing.T) {
 
 func TestMetrics_ReadSymbolTokenBudget(t *testing.T) {
 	root, st, m := freshFixtureTreesitter(t)
-	rec, err := st.GetSymbolByID("src/billing/billing.go#function#ProcessPayment#56")
+	rec, err := st.GetSymbolByID("src/billing/billing.go#function#ProcessPayment")
 	if err != nil {
 		t.Fatal(err)
 	}

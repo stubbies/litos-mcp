@@ -22,7 +22,7 @@
       "col": 25,
       "enclosing_symbol": "HandleCharge",
       "enclosing_kind": "function",
-      "enclosing_symbol_id": "src/handlers/payment.go#function#HandleCharge#21"
+      "enclosing_symbol_id": "src/handlers/payment.go#function#PaymentHandler.HandleCharge"
     },
     "process_payment_min_hits": 1
   },
@@ -35,7 +35,7 @@
   "thresholds": {
     "search_token_budget": 600,
     "callers_token_budget": 300,
-    "map_token_budget": 1000,
+    "map_token_budget": 1200,
     "check_token_budget": 200,
     "grep_vs_litos_ratio_max": 0.5,
     "read_token_budget": 400,

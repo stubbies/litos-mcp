@@ -2,7 +2,7 @@ package store
 
 // SchemaVersion is the PRAGMA user_version written by initSchema.
 // Bump monotonically when the on-disk schema or index semantics change.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS files (
@@ -20,10 +20,14 @@ CREATE TABLE IF NOT EXISTS symbols (
   start_line INTEGER NOT NULL,
   end_line INTEGER NOT NULL,
   start_byte INTEGER,
-  end_byte INTEGER
+  end_byte INTEGER,
+  ordinal INTEGER NOT NULL DEFAULT 1,
+  signature TEXT NOT NULL DEFAULT '',
+  doc_comment TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_symbols_file_path ON symbols(file_path);
+CREATE INDEX IF NOT EXISTS idx_symbols_lookup ON symbols(file_path, name, kind);
 
 CREATE TABLE IF NOT EXISTS call_sites (
   id INTEGER PRIMARY KEY,

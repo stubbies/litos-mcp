@@ -100,6 +100,10 @@ func SyncPaths(ctx context.Context, repoRoot string, st *store.Store, ext Extrac
 	if err != nil {
 		return fmt.Errorf("extract: %w", err)
 	}
+	extracted, err = FillSignatures(repoRoot, extracted)
+	if err != nil {
+		return fmt.Errorf("signatures: %w", err)
+	}
 	calls, err := ExtractCallSites(ctx, repoRoot, paths)
 	if err != nil {
 		return fmt.Errorf("extract call sites: %w", err)
@@ -124,9 +128,10 @@ func (c *SyncCoordinator) Hydrate(ctx context.Context) (time.Duration, error) {
 	defer c.mu.Unlock()
 
 	// Capability upgrades (and empty post-migration DBs with missing meta) get a
-	// full reindex. store.Rebuilt() alone is handled by openRepoAt / fileCount==0.
+	// full forced reindex so unchanged mtime/size files are re-extracted with the
+	// active boundary/callers indexers.
 	if c.capabilitiesMismatchLocked() {
-		if _, err := c.reconcileFullLocked(ctx); err != nil {
+		if _, err := c.reconcileForceLocked(ctx); err != nil {
 			return 0, err
 		}
 		elapsed := time.Since(start)
@@ -529,6 +534,18 @@ func (c *SyncCoordinator) ReconcileFull(ctx context.Context) (*ReindexResult, er
 
 func (c *SyncCoordinator) reconcileFullLocked(ctx context.Context) (*ReindexResult, error) {
 	result, err := Reindex(ctx, c.repoRoot, c.store, c.ext)
+	if err != nil {
+		return nil, err
+	}
+	c.reconcileNeeded = false
+	if err := c.persistSyncMeta(-1); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *SyncCoordinator) reconcileForceLocked(ctx context.Context) (*ReindexResult, error) {
+	result, err := ReindexForce(ctx, c.repoRoot, c.store, c.ext)
 	if err != nil {
 		return nil, err
 	}

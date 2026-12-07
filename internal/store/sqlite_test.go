@@ -171,7 +171,7 @@ func TestFTS5_InsertAndSearch(t *testing.T) {
 		h.StartLine != 45 || h.EndLine != 75 || h.Scope != "BillingService" {
 		t.Fatalf("unexpected hit: %+v", h)
 	}
-	wantID := "src/billing.go#function#ProcessPayment#45"
+	wantID := "src/billing.go#function#BillingService.ProcessPayment"
 	if h.SymbolID != wantID {
 		t.Fatalf("symbol_id = %q, want %q", h.SymbolID, wantID)
 	}
@@ -693,13 +693,12 @@ func TestSearch_MatchedInKind(t *testing.T) {
 
 func TestFormatAndParseSymbolID(t *testing.T) {
 	rec := store.SymbolRecord{
-		FilePath:  "src/billing/billing.go",
-		Kind:      "function",
-		Name:      "ProcessPayment",
-		StartLine: 56,
+		FilePath: "src/billing/billing.go",
+		Kind:     "function",
+		Name:     "ProcessPayment",
 	}
 	id := store.FormatSymbolID(rec)
-	want := "src/billing/billing.go#function#ProcessPayment#56"
+	want := "src/billing/billing.go#function#ProcessPayment"
 	if id != want {
 		t.Fatalf("FormatSymbolID = %q, want %q", id, want)
 	}
@@ -709,8 +708,50 @@ func TestFormatAndParseSymbolID(t *testing.T) {
 		t.Fatalf("ParseSymbolID: %v", err)
 	}
 	if parsed.FilePath != rec.FilePath || parsed.Kind != rec.Kind ||
-		parsed.Name != rec.Name || parsed.StartLine != rec.StartLine {
+		parsed.Name != rec.Name || parsed.Scope != "" || parsed.Ordinal != 1 {
 		t.Fatalf("parsed = %+v, want %+v", parsed, rec)
+	}
+}
+
+func TestFormatAndParseSymbolID_WithScope(t *testing.T) {
+	rec := store.SymbolRecord{
+		FilePath: "src/handlers/payment.go",
+		Kind:     "function",
+		Name:     "HandleCharge",
+		Scope:    "PaymentHandler",
+	}
+	id := store.FormatSymbolID(rec)
+	want := "src/handlers/payment.go#function#PaymentHandler.HandleCharge"
+	if id != want {
+		t.Fatalf("FormatSymbolID = %q, want %q", id, want)
+	}
+	parsed, err := store.ParseSymbolID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Scope != "PaymentHandler" || parsed.Name != "HandleCharge" {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+}
+
+func TestFormatAndParseSymbolID_Ordinal(t *testing.T) {
+	rec := store.SymbolRecord{
+		FilePath: "a.go",
+		Kind:     "function",
+		Name:     "init",
+		Ordinal:  2,
+	}
+	id := store.FormatSymbolID(rec)
+	want := "a.go#function#init@2"
+	if id != want {
+		t.Fatalf("FormatSymbolID = %q, want %q", id, want)
+	}
+	parsed, err := store.ParseSymbolID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Name != "init" || parsed.Ordinal != 2 {
+		t.Fatalf("parsed = %+v", parsed)
 	}
 }
 
@@ -723,14 +764,22 @@ func TestParseSymbolID_HashInPath(t *testing.T) {
 	if parsed.FilePath != "src/foo#bar/baz.go" || parsed.Name != "Fn" || parsed.StartLine != 10 {
 		t.Fatalf("parsed = %+v", parsed)
 	}
+
+	canonical := "src/foo#bar/baz.go#function#Fn"
+	parsed, err = store.ParseSymbolID(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.FilePath != "src/foo#bar/baz.go" || parsed.Name != "Fn" || parsed.StartLine != 0 {
+		t.Fatalf("parsed = %+v", parsed)
+	}
 }
 
 func TestParseSymbolID_HashInNameNotSupported(t *testing.T) {
 	rec := store.SymbolRecord{
-		FilePath:  "a.go",
-		Kind:      "function",
-		Name:      "foo#bar",
-		StartLine: 10,
+		FilePath: "a.go",
+		Kind:     "function",
+		Name:     "foo#bar",
 	}
 	id := store.FormatSymbolID(rec)
 	parsed, err := store.ParseSymbolID(id)
@@ -743,11 +792,76 @@ func TestParseSymbolID_HashInNameNotSupported(t *testing.T) {
 }
 
 func TestParseSymbolID_Invalid(t *testing.T) {
-	cases := []string{"", "no-separators", "a#b#c", "a#b#c#notint"}
+	cases := []string{"", "no-separators", "a#b"}
 	for _, id := range cases {
 		if _, err := store.ParseSymbolID(id); err == nil {
 			t.Errorf("ParseSymbolID(%q) expected error", id)
 		}
+	}
+}
+
+func TestGetSymbolByID_LegacyLineFallback(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	meta := store.FileMeta{Path: "src/billing.go", MtimeNs: 1, Size: 100}
+	symbols := []store.SymbolRecord{
+		{Name: "ProcessPayment", Kind: "function", StartLine: 80, EndLine: 100},
+	}
+	if err := st.UpsertFile(meta, symbols, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy ID still points at old start_line 56; fuzzy resolve to line 80.
+	rec, err := st.GetSymbolByID("src/billing.go#function#ProcessPayment#56")
+	if err != nil {
+		t.Fatalf("legacy fallback: %v", err)
+	}
+	if rec.StartLine != 80 || rec.Name != "ProcessPayment" {
+		t.Fatalf("rec = %+v", rec)
+	}
+
+	// Canonical ID also resolves.
+	rec, err = st.GetSymbolByID("src/billing.go#function#ProcessPayment")
+	if err != nil {
+		t.Fatalf("canonical: %v", err)
+	}
+	if rec.StartLine != 80 {
+		t.Fatalf("start_line = %d", rec.StartLine)
+	}
+}
+
+func TestGetSymbolByID_DuplicateInitOrdinal(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "init", Kind: "function", StartLine: 10, EndLine: 12},
+		{Name: "init", Kind: "function", StartLine: 20, EndLine: 22},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := st.GetSymbolByID("a.go#function#init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.StartLine != 10 || first.Ordinal != 1 {
+		t.Fatalf("first = %+v", first)
+	}
+
+	second, err := st.GetSymbolByID("a.go#function#init@2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.StartLine != 20 || second.Ordinal != 2 {
+		t.Fatalf("second = %+v", second)
 	}
 }
 
@@ -773,7 +887,7 @@ func TestUpsertFile_ByteColumnsRoundTrip(t *testing.T) {
 		t.Fatalf("UpsertFile: %v", err)
 	}
 
-	rec, err := st.GetSymbolByID("src/billing.go#function#ProcessPayment#45")
+	rec, err := st.GetSymbolByID("src/billing.go#function#BillingService.ProcessPayment")
 	if err != nil {
 		t.Fatalf("GetSymbolByID: %v", err)
 	}
@@ -781,7 +895,7 @@ func TestUpsertFile_ByteColumnsRoundTrip(t *testing.T) {
 		t.Fatalf("bytes = (%d, %d), want (1200, 3400)", rec.StartByte, rec.EndByte)
 	}
 
-	rec, err = st.GetSymbolByID("src/billing.go#function#RefundPayment#80")
+	rec, err = st.GetSymbolByID("src/billing.go#function#RefundPayment")
 	if err != nil {
 		t.Fatalf("GetSymbolByID refund: %v", err)
 	}
@@ -816,7 +930,7 @@ func TestGetSymbolByID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	id := "src/billing.go#function#ProcessPayment#45"
+	id := "src/billing.go#function#BillingService.ProcessPayment"
 	rec, err := st.GetSymbolByID(id)
 	if err != nil {
 		t.Fatalf("GetSymbolByID: %v", err)
@@ -825,11 +939,20 @@ func TestGetSymbolByID(t *testing.T) {
 		t.Fatalf("unexpected record: %+v", rec)
 	}
 
+	// Scope-agnostic unique match.
+	rec, err = st.GetSymbolByID("src/billing.go#function#ProcessPayment")
+	if err != nil {
+		t.Fatalf("scope-agnostic: %v", err)
+	}
+	if rec.Scope != "BillingService" {
+		t.Fatalf("scope = %q", rec.Scope)
+	}
+
 	if _, err := st.GetSymbolByID("bad-id"); err == nil {
 		t.Fatal("expected error for invalid id")
 	}
-	if _, err := st.GetSymbolByID("src/billing.go#function#Gone#99"); err == nil {
-		t.Fatal("expected error for stale id")
+	if _, err := st.GetSymbolByID("src/billing.go#function#Gone"); err == nil {
+		t.Fatal("expected error for missing symbol")
 	}
 }
 
@@ -899,7 +1022,7 @@ func TestSearch_NameMatchExact(t *testing.T) {
 	if hits[0].MatchedIn != "symbol" {
 		t.Fatalf("matched_in = %q, want symbol", hits[0].MatchedIn)
 	}
-	wantID := "a.go#function#ProcessPayment#10"
+	wantID := "a.go#function#ProcessPayment"
 	if hits[0].SymbolID != wantID {
 		t.Fatalf("symbol_id = %q, want %q", hits[0].SymbolID, wantID)
 	}
@@ -1096,7 +1219,7 @@ func TestFindCallers_ProcessPayment(t *testing.T) {
 	if h.EnclosingSymbol != "HandleCharge" || h.EnclosingKind != "function" || h.EnclosingScope != "PaymentHandler" {
 		t.Fatalf("unexpected enclosing: %+v", h)
 	}
-	wantID := "src/handlers/payment.go#function#HandleCharge#21"
+	wantID := "src/handlers/payment.go#function#PaymentHandler.HandleCharge"
 	if h.EnclosingSymbolID != wantID {
 		t.Fatalf("enclosing_symbol_id = %q, want %q", h.EnclosingSymbolID, wantID)
 	}

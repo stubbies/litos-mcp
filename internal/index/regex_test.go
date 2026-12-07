@@ -33,8 +33,10 @@ type Ledger interface {
 	}
 
 	names := map[string]int{}
+	scopes := map[string]string{}
 	for _, sym := range symbols {
 		names[sym.Name] = sym.EndLine
+		scopes[sym.Name] = sym.Scope
 		if sym.EndLine < sym.StartLine {
 			t.Fatalf("%s: end_line %d < start_line %d", sym.Name, sym.EndLine, sym.StartLine)
 		}
@@ -51,6 +53,9 @@ type Ledger interface {
 	}
 	if end := names["ProcessPayment"]; end != 8 {
 		t.Fatalf("ProcessPayment end_line=%d want 8", end)
+	}
+	if scopes["ProcessPayment"] != "BillingService" {
+		t.Fatalf("ProcessPayment scope = %q, want BillingService", scopes["ProcessPayment"])
 	}
 }
 
@@ -115,13 +120,21 @@ def helper():
 	}
 
 	names := map[string]bool{}
+	scopes := map[string]string{}
 	for _, sym := range symbols {
 		names[sym.Name] = true
+		scopes[sym.Name] = sym.Scope
 	}
 	for _, want := range []string{"PaymentService", "process", "helper"} {
 		if !names[want] {
 			t.Fatalf("missing symbol %q", want)
 		}
+	}
+	if scopes["process"] != "PaymentService" {
+		t.Fatalf("process scope = %q, want PaymentService", scopes["process"])
+	}
+	if scopes["helper"] != "" {
+		t.Fatalf("helper scope = %q, want empty", scopes["helper"])
 	}
 }
 

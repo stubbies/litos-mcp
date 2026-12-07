@@ -120,13 +120,16 @@ func groupSymbolsByFile(symbols []store.SymbolRecord) map[string][]store.SymbolR
 	out := make(map[string][]store.SymbolRecord)
 	for _, sym := range symbols {
 		out[sym.FilePath] = append(out[sym.FilePath], store.SymbolRecord{
-			Name:      sym.Name,
-			Kind:      sym.Kind,
-			Scope:     sym.Scope,
-			StartLine: sym.StartLine,
-			EndLine:   sym.EndLine,
-			StartByte: sym.StartByte,
-			EndByte:   sym.EndByte,
+			Name:       sym.Name,
+			Kind:       sym.Kind,
+			Scope:      sym.Scope,
+			StartLine:  sym.StartLine,
+			EndLine:    sym.EndLine,
+			StartByte:  sym.StartByte,
+			EndByte:    sym.EndByte,
+			Ordinal:    sym.Ordinal,
+			Signature:  sym.Signature,
+			DocComment: sym.DocComment,
 		})
 	}
 	return out

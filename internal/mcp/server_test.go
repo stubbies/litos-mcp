@@ -126,8 +126,8 @@ func TestMCP_SearchSchema(t *testing.T) {
 	if hits[0]["symbol"] != "ProcessPayment" {
 		t.Fatalf("symbol = %v, want ProcessPayment", hits[0]["symbol"])
 	}
-	if hits[0]["symbol_id"] != "main.go#function#ProcessPayment#3" {
-		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment#3", hits[0]["symbol_id"])
+	if hits[0]["symbol_id"] != "main.go#function#ProcessPayment" {
+		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment", hits[0]["symbol_id"])
 	}
 }
 
@@ -183,8 +183,8 @@ func TestMCP_OutlineFile(t *testing.T) {
 	if entries[1]["symbol"] != "helper" {
 		t.Fatalf("second symbol = %v, want helper", entries[1]["symbol"])
 	}
-	if entries[0]["symbol_id"] != "main.go#function#ProcessPayment#3" {
-		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment#3", entries[0]["symbol_id"])
+	if entries[0]["symbol_id"] != "main.go#function#ProcessPayment" {
+		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment", entries[0]["symbol_id"])
 	}
 }
 
@@ -286,8 +286,8 @@ func TestMCP_SearchNameMatchExact(t *testing.T) {
 	if hits[0]["symbol"] != "ProcessPayment" {
 		t.Fatalf("symbol = %v, want ProcessPayment", hits[0]["symbol"])
 	}
-	if hits[0]["symbol_id"] != "main.go#function#ProcessPayment#3" {
-		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment#3", hits[0]["symbol_id"])
+	if hits[0]["symbol_id"] != "main.go#function#ProcessPayment" {
+		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment", hits[0]["symbol_id"])
 	}
 
 	symbolID := hits[0]["symbol_id"].(string)
@@ -646,8 +646,8 @@ func TestMCP_FindCallersByName(t *testing.T) {
 	if callerHit["callee_name"] != "ProcessPayment" {
 		t.Fatalf("callee_name = %v, want ProcessPayment", callerHit["callee_name"])
 	}
-	if callerHit["enclosing_symbol_id"] != "main.go#function#HandleCharge#5" {
-		t.Fatalf("enclosing_symbol_id = %v, want main.go#function#HandleCharge#5", callerHit["enclosing_symbol_id"])
+	if callerHit["enclosing_symbol_id"] != "main.go#function#HandleCharge" {
+		t.Fatalf("enclosing_symbol_id = %v, want main.go#function#HandleCharge", callerHit["enclosing_symbol_id"])
 	}
 }
 
@@ -656,7 +656,7 @@ func TestMCP_FindCallersBySymbolID(t *testing.T) {
 	defer cleanup()
 
 	text := callToolText(t, session, "find_callers", map[string]any{
-		"symbol_id": "main.go#function#ProcessPayment#3",
+		"symbol_id": "main.go#function#ProcessPayment",
 	})
 
 	var hits []map[string]any

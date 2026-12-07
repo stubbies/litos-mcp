@@ -188,6 +188,12 @@ func (r *IgnoreRules) SkipFile(relPath string, _ string) bool {
 	return !IsAllowedExtension(ext)
 }
 
+// IsIgnored reports whether relPath matches a gitignore/exclude pattern,
+// without applying extension allowlists used by SkipFile.
+func (r *IgnoreRules) IsIgnored(relPath string, isDir bool) bool {
+	return r.ignored(relPath, isDir)
+}
+
 // IsDefaultSkippedDir reports whether relPath contains a default skip directory segment.
 func IsDefaultSkippedDir(relPath string) bool {
 	relPath = filepath.ToSlash(relPath)

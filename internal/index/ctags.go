@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/stubbies/litos-mcp/internal/store"
 )
@@ -155,7 +156,7 @@ func parseCtagsJSON(repoRoot string, data []byte) ([]store.SymbolRecord, error) 
 		if endLine <= 0 {
 			endLine = rawInt(raw, "e")
 		}
-		scope := rawStringDefault(raw, "scope", rawStringDefault(raw, "S", ""))
+		scope := normalizeCtagsScope(rawStringDefault(raw, "scope", rawStringDefault(raw, "S", "")))
 
 		symbols = append(symbols, store.SymbolRecord{
 			Name:      name,
@@ -170,6 +171,22 @@ func parseCtagsJSON(repoRoot string, data []byte) ([]store.SymbolRecord, error) 
 		return nil, fmt.Errorf("ctags: read output: %w", err)
 	}
 	return symbols, nil
+}
+
+// normalizeCtagsScope strips ctags scope kind prefixes like "struct:", "class:", "interface:".
+func normalizeCtagsScope(scope string) string {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return ""
+	}
+	if i := strings.IndexByte(scope, ':'); i >= 0 {
+		prefix := scope[:i]
+		switch prefix {
+		case "struct", "class", "interface", "enum", "namespace", "module", "type":
+			return strings.TrimSpace(scope[i+1:])
+		}
+	}
+	return scope
 }
 
 func rawString(raw map[string]json.RawMessage, key string) (string, bool) {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,21 +115,25 @@ func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []Ca
 	}
 
 	stmt, err := tx.Prepare(`
-		INSERT INTO symbols (name, file_path, kind, scope, start_line, end_line, start_byte, end_byte)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO symbols (name, file_path, kind, scope, start_line, end_line, start_byte, end_byte, ordinal, signature, doc_comment)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare symbol insert: %w", err)
 	}
 	defer stmt.Close()
 
+	symbols = AssignOrdinals(append([]SymbolRecord(nil), symbols...))
 	for _, sym := range symbols {
-		scope := sym.Scope
-		if scope == "" {
-			scope = ""
+		ordinal := sym.Ordinal
+		if ordinal <= 0 {
+			ordinal = 1
 		}
 		startByte, endByte := symbolByteColumns(sym)
-		if _, err := stmt.Exec(sym.Name, meta.Path, sym.Kind, scope, sym.StartLine, sym.EndLine, startByte, endByte); err != nil {
+		if _, err := stmt.Exec(
+			sym.Name, meta.Path, sym.Kind, sym.Scope, sym.StartLine, sym.EndLine,
+			startByte, endByte, ordinal, sym.Signature, sym.DocComment,
+		); err != nil {
 			return fmt.Errorf("insert symbol %q in %s: %w", sym.Name, meta.Path, err)
 		}
 	}
@@ -425,7 +430,7 @@ func dirPrefixWhere(dir string) (string, []any) {
 
 func (s *Store) mapDirectoryDefinitions(where string, args []any, limit int) ([]OutlineEntry, error) {
 	sql := fmt.Sprintf(`
-		SELECT name, file_path, kind, scope, start_line, end_line
+		SELECT name, file_path, kind, scope, start_line, end_line, ordinal, signature, doc_comment
 		FROM symbols
 		WHERE %s
 		ORDER BY file_path, start_line
@@ -442,7 +447,10 @@ func (s *Store) mapDirectoryDefinitions(where string, args []any, limit int) ([]
 	var entries []OutlineEntry
 	for rows.Next() {
 		var rec SymbolRecord
-		if err := rows.Scan(&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine); err != nil {
+		if err := rows.Scan(
+			&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine,
+			&rec.Ordinal, &rec.Signature, &rec.DocComment,
+		); err != nil {
 			return nil, fmt.Errorf("scan map definition: %w", err)
 		}
 		entries = append(entries, OutlineEntryFromRecord(rec))
@@ -541,27 +549,25 @@ func (s *Store) InsertCallSite(rec CallSiteRecord) error {
 }
 
 func (s *Store) resolveEnclosingSymbolID(filePath, name, kind, scope string, line int) (string, error) {
-	var startLine int
+	var rec SymbolRecord
 	err := s.db.QueryRow(`
-		SELECT start_line
+		SELECT name, file_path, kind, scope, start_line, end_line, ordinal, signature, doc_comment
 		FROM symbols
 		WHERE file_path = ? AND name = ? AND kind = ? AND COALESCE(scope, '') = ?
 			AND start_line <= ? AND end_line >= ?
 		ORDER BY (end_line - start_line) ASC
 		LIMIT 1
-	`, filePath, name, kind, scope, line, line).Scan(&startLine)
+	`, filePath, name, kind, scope, line, line).Scan(
+		&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine,
+		&rec.Ordinal, &rec.Signature, &rec.DocComment,
+	)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("resolve enclosing symbol id: %w", err)
 	}
-	return FormatSymbolID(SymbolRecord{
-		FilePath:  filePath,
-		Kind:      kind,
-		Name:      name,
-		StartLine: startLine,
-	}), nil
+	return FormatSymbolID(rec), nil
 }
 
 // Search queries FTS5 and returns ranked hits joined with line-range metadata.
@@ -636,7 +642,7 @@ func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit,
 	var args []any
 	if mode == "exact" {
 		sql = `
-			SELECT file_path, name, kind, start_line, end_line, scope
+			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
 			FROM symbols
 			WHERE name = ?
 			ORDER BY file_path, start_line
@@ -646,7 +652,7 @@ func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit,
 	} else {
 		pattern := "%" + escapeLike(query) + "%"
 		sql = `
-			SELECT file_path, name, kind, start_line, end_line, scope
+			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
 			FROM symbols
 			WHERE name LIKE ? ESCAPE '\'
 			ORDER BY file_path, start_line
@@ -665,7 +671,7 @@ func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit,
 
 func (s *Store) searchFTS(ftsQuery string, limit int) ([]SearchHit, error) {
 	rows, err := s.db.Query(`
-		SELECT s.file_path, s.name, s.kind, s.start_line, s.end_line, s.scope
+		SELECT s.file_path, s.name, s.kind, s.start_line, s.end_line, s.scope, s.ordinal, s.signature
 		FROM symbols_fts f
 		JOIN symbols s ON f.rowid = s.id
 		WHERE symbols_fts MATCH ?
@@ -686,11 +692,12 @@ func (s *Store) searchLikeFallback(query string, limit int, matchMode string) ([
 	}
 
 	tokenClauses := make([]string, 0, len(tokens))
-	args := make([]any, 0, len(tokens)*2)
+	args := make([]any, 0, len(tokens)*5)
 	for _, tok := range tokens {
 		pattern := "%" + escapeLike(tok) + "%"
-		tokenClauses = append(tokenClauses, "(name LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\')")
-		args = append(args, pattern, pattern)
+		tokenClauses = append(tokenClauses,
+			"(name LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\' OR scope LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\' OR doc_comment LIKE ? ESCAPE '\\')")
+		args = append(args, pattern, pattern, pattern, pattern, pattern)
 	}
 
 	joiner := " AND "
@@ -699,7 +706,7 @@ func (s *Store) searchLikeFallback(query string, limit int, matchMode string) ([
 	}
 
 	sql := fmt.Sprintf(`
-		SELECT file_path, name, kind, start_line, end_line, scope
+		SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
 		FROM symbols
 		WHERE %s
 		ORDER BY file_path, start_line
@@ -719,14 +726,18 @@ func scanSearchHits(rows *sql.Rows) ([]SearchHit, error) {
 	var hits []SearchHit
 	for rows.Next() {
 		var h SearchHit
-		if err := rows.Scan(&h.FilePath, &h.Symbol, &h.Kind, &h.StartLine, &h.EndLine, &h.Scope); err != nil {
+		var ordinal int
+		if err := rows.Scan(&h.FilePath, &h.Symbol, &h.Kind, &h.StartLine, &h.EndLine, &h.Scope, &ordinal, &h.Signature); err != nil {
 			return nil, fmt.Errorf("scan search hit: %w", err)
 		}
 		h.SymbolID = FormatSymbolID(SymbolRecord{
 			FilePath:  h.FilePath,
 			Kind:      h.Kind,
 			Name:      h.Symbol,
+			Scope:     h.Scope,
 			StartLine: h.StartLine,
+			Ordinal:   ordinal,
+			Signature: h.Signature,
 		})
 		hits = append(hits, h)
 	}
@@ -736,37 +747,200 @@ func scanSearchHits(rows *sql.Rows) ([]SearchHit, error) {
 	return hits, nil
 }
 
+const symbolSelectCols = `name, file_path, kind, scope, start_line, end_line, start_byte, end_byte, ordinal, signature, doc_comment`
+
+func scanSymbolRow(scanner interface {
+	Scan(dest ...any) error
+}) (SymbolRecord, error) {
+	var rec SymbolRecord
+	var startByte, endByte sql.NullInt64
+	if err := scanner.Scan(
+		&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine,
+		&startByte, &endByte, &rec.Ordinal, &rec.Signature, &rec.DocComment,
+	); err != nil {
+		return SymbolRecord{}, err
+	}
+	rec.StartByte = nullByteToInt(startByte)
+	rec.EndByte = nullByteToInt(endByte)
+	if rec.Ordinal <= 0 {
+		rec.Ordinal = 1
+	}
+	return rec, nil
+}
+
 // GetSymbolByID looks up a symbol by its stable symbol_id string.
+// Resolution cascade:
+//  1. Exact match on (file_path, kind, scope, name, ordinal)
+//  2. Scope-agnostic match on (file_path, kind, name) when unique in the file
+//  3. Legacy #start_line fallback: nearest (file_path, name) match
 func (s *Store) GetSymbolByID(id string) (SymbolRecord, error) {
 	key, err := ParseSymbolID(id)
 	if err != nil {
 		return SymbolRecord{}, err
 	}
+	ordinal := key.Ordinal
+	if ordinal <= 0 {
+		ordinal = 1
+	}
 
-	var rec SymbolRecord
-	var startByte, endByte sql.NullInt64
-	err = s.db.QueryRow(`
-		SELECT name, file_path, kind, scope, start_line, end_line, start_byte, end_byte
+	// 1. Exact structural match.
+	rec, err := s.getSymbolExact(key.FilePath, key.Kind, key.Scope, key.Name, ordinal)
+	if err == nil {
+		return rec, nil
+	}
+	if !errors.Is(err, ErrSymbolNotFound) {
+		return SymbolRecord{}, err
+	}
+
+	// 2. Scope-agnostic unique match in file.
+	rec, err = s.getSymbolScopeAgnostic(key.FilePath, key.Kind, key.Name)
+	if err == nil {
+		return rec, nil
+	}
+	if !errors.Is(err, ErrSymbolNotFound) {
+		return SymbolRecord{}, err
+	}
+
+	// 3. Legacy start_line fuzzy fallback.
+	if key.StartLine > 0 {
+		rec, err = s.getSymbolLegacyLine(key.FilePath, key.Kind, key.Name, key.StartLine)
+		if err == nil {
+			return rec, nil
+		}
+		if !errors.Is(err, ErrSymbolNotFound) {
+			return SymbolRecord{}, err
+		}
+	}
+
+	return SymbolRecord{}, fmt.Errorf("%w: %s", ErrSymbolNotFound, id)
+}
+
+func (s *Store) getSymbolExact(filePath, kind, scope, name string, ordinal int) (SymbolRecord, error) {
+	row := s.db.QueryRow(`
+		SELECT `+symbolSelectCols+`
 		FROM symbols
-		WHERE file_path = ? AND kind = ? AND name = ? AND start_line = ?
-	`, key.FilePath, key.Kind, key.Name, key.StartLine).Scan(
-		&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine, &startByte, &endByte,
-	)
+		WHERE file_path = ? AND kind = ? AND COALESCE(scope, '') = ? AND name = ? AND ordinal = ?
+	`, filePath, kind, scope, name, ordinal)
+	rec, err := scanSymbolRow(row)
 	if err == sql.ErrNoRows {
-		return SymbolRecord{}, fmt.Errorf("%w: %s", ErrSymbolNotFound, id)
+		return SymbolRecord{}, ErrSymbolNotFound
 	}
 	if err != nil {
-		return SymbolRecord{}, fmt.Errorf("get symbol by id: %w", err)
+		return SymbolRecord{}, fmt.Errorf("get symbol exact: %w", err)
 	}
-	rec.StartByte = nullByteToInt(startByte)
-	rec.EndByte = nullByteToInt(endByte)
 	return rec, nil
+}
+
+func (s *Store) getSymbolScopeAgnostic(filePath, kind, name string) (SymbolRecord, error) {
+	rows, err := s.db.Query(`
+		SELECT `+symbolSelectCols+`
+		FROM symbols
+		WHERE file_path = ? AND kind = ? AND name = ?
+		ORDER BY start_line
+	`, filePath, kind, name)
+	if err != nil {
+		return SymbolRecord{}, fmt.Errorf("get symbol scope-agnostic: %w", err)
+	}
+	defer rows.Close()
+
+	var matches []SymbolRecord
+	for rows.Next() {
+		rec, err := scanSymbolRow(rows)
+		if err != nil {
+			return SymbolRecord{}, fmt.Errorf("scan symbol: %w", err)
+		}
+		matches = append(matches, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return SymbolRecord{}, err
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	return SymbolRecord{}, ErrSymbolNotFound
+}
+
+func (s *Store) getSymbolLegacyLine(filePath, kind, name string, startLine int) (SymbolRecord, error) {
+	rows, err := s.db.Query(`
+		SELECT `+symbolSelectCols+`
+		FROM symbols
+		WHERE file_path = ? AND name = ?
+		ORDER BY start_line
+	`, filePath, name)
+	if err != nil {
+		return SymbolRecord{}, fmt.Errorf("get symbol legacy: %w", err)
+	}
+	defer rows.Close()
+
+	var matches []SymbolRecord
+	for rows.Next() {
+		rec, err := scanSymbolRow(rows)
+		if err != nil {
+			return SymbolRecord{}, fmt.Errorf("scan symbol: %w", err)
+		}
+		matches = append(matches, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return SymbolRecord{}, err
+	}
+	if len(matches) == 0 {
+		return SymbolRecord{}, ErrSymbolNotFound
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+
+	// Prefer matching kind; tolerate function vs method across indexers.
+	var preferred []SymbolRecord
+	for _, m := range matches {
+		if m.Kind == kind || kindsCompatible(m.Kind, kind) {
+			preferred = append(preferred, m)
+		}
+	}
+	if len(preferred) == 0 {
+		preferred = matches
+	}
+	if len(preferred) == 1 {
+		return preferred[0], nil
+	}
+
+	best := preferred[0]
+	bestDist := absInt(best.StartLine - startLine)
+	for _, m := range preferred[1:] {
+		dist := absInt(m.StartLine - startLine)
+		if dist < bestDist {
+			best = m
+			bestDist = dist
+		}
+	}
+	return best, nil
+}
+
+func kindsCompatible(a, b string) bool {
+	if a == b {
+		return true
+	}
+	pair := a + "/" + b
+	switch pair {
+	case "function/method", "method/function", "func/function", "function/func",
+		"method/func", "func/method":
+		return true
+	default:
+		return false
+	}
+}
+
+func absInt(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // ListSymbolsByFile returns all symbols in filePath ordered by start_line.
 func (s *Store) ListSymbolsByFile(filePath string) ([]SymbolRecord, error) {
 	rows, err := s.db.Query(`
-		SELECT name, file_path, kind, scope, start_line, end_line, start_byte, end_byte
+		SELECT `+symbolSelectCols+`
 		FROM symbols
 		WHERE file_path = ?
 		ORDER BY start_line
@@ -778,13 +952,10 @@ func (s *Store) ListSymbolsByFile(filePath string) ([]SymbolRecord, error) {
 
 	var symbols []SymbolRecord
 	for rows.Next() {
-		var rec SymbolRecord
-		var startByte, endByte sql.NullInt64
-		if err := rows.Scan(&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine, &startByte, &endByte); err != nil {
+		rec, err := scanSymbolRow(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan symbol row: %w", err)
 		}
-		rec.StartByte = nullByteToInt(startByte)
-		rec.EndByte = nullByteToInt(endByte)
 		symbols = append(symbols, rec)
 	}
 	if err := rows.Err(); err != nil {
