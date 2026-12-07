@@ -138,6 +138,47 @@ func TestFormatSymbolSlices_CallersCallees(t *testing.T) {
 	}
 }
 
+func TestFormatDiffImpact_Compact(t *testing.T) {
+	result := query.DiffImpactResult{
+		Base:              "HEAD",
+		ModifiedFileCount: 1,
+		ModifiedSymbols: []query.ImpactedSymbol{
+			{
+				SymbolID:  "src/billing/billing.go#function#ProcessPayment",
+				StartLine: 56,
+				EndLine:   82,
+				Signature: "func ProcessPayment()",
+				Callers: []store.CallerHit{
+					{
+						FilePath:          "src/handlers/payment.go",
+						Line:              27,
+						EnclosingSymbolID: "src/handlers/payment.go#function#PaymentHandler.HandleCharge",
+					},
+				},
+			},
+		},
+		UnscopedHunks: []query.UnscopedHunk{
+			{FilePath: "go.mod", StartLine: 3, EndLine: 3},
+		},
+		DeletedFiles: []string{"old.go"},
+	}
+	got := FormatDiffImpact(result)
+	for _, part := range []string{
+		"diff impact (base=HEAD, files=1):",
+		"changed symbols (1):",
+		"src/billing/billing.go#function#ProcessPayment L56-82 | func ProcessPayment()",
+		"callers (1): src/handlers/payment.go:27 <-",
+		"unscoped hunks (1):",
+		"go.mod L3-3",
+		"deleted files (1):",
+		"old.go",
+	} {
+		if !strings.Contains(got, part) {
+			t.Fatalf("format missing %q\n%s", part, got)
+		}
+	}
+}
+
 func TestFormatCheckFile_OKAndErrors(t *testing.T) {
 	ok := FormatCheckFile(query.CheckFileResult{FilePath: "main.go", OK: true})
 	if ok != "ok main.go" {

@@ -173,3 +173,49 @@ func FormatCheckFile(result query.CheckFileResult) string {
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
+
+// FormatDiffImpact renders git-diff symbol impact as compact text.
+func FormatDiffImpact(result query.DiffImpactResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "diff impact (base=%s, files=%d):\n", result.Base, result.ModifiedFileCount)
+	fmt.Fprintf(&b, "changed symbols (%d):\n", len(result.ModifiedSymbols))
+	for _, s := range result.ModifiedSymbols {
+		writeSymbolLine(&b, s.SymbolID, s.StartLine, s.EndLine, s.Signature)
+		if s.Callers != nil {
+			fmt.Fprintf(&b, "  callers (%d):", len(s.Callers))
+			if len(s.Callers) == 0 {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+				for i, h := range s.Callers {
+					if i > 0 {
+						b.WriteString("; ")
+					}
+					enclosing := h.EnclosingSymbolID
+					if enclosing == "" {
+						enclosing = h.EnclosingSymbol
+					}
+					fmt.Fprintf(&b, "%s:%d <- %s", h.FilePath, h.Line, enclosing)
+				}
+				b.WriteByte('\n')
+			}
+		}
+	}
+	if len(result.UnscopedHunks) > 0 {
+		fmt.Fprintf(&b, "unscoped hunks (%d):\n", len(result.UnscopedHunks))
+		for _, h := range result.UnscopedHunks {
+			if h.StartLine == 0 && h.EndLine == 0 {
+				fmt.Fprintf(&b, "%s (pure deletion)\n", h.FilePath)
+				continue
+			}
+			fmt.Fprintf(&b, "%s L%d-%d\n", h.FilePath, h.StartLine, h.EndLine)
+		}
+	}
+	if len(result.DeletedFiles) > 0 {
+		fmt.Fprintf(&b, "deleted files (%d):\n", len(result.DeletedFiles))
+		for _, p := range result.DeletedFiles {
+			fmt.Fprintf(&b, "%s\n", p)
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}

@@ -15,39 +15,40 @@ import (
 )
 
 const (
-	searchToolDescription       = "Search symbols by keywords or name_match; compact symbol_id + signature hits."
-	readToolDescription         = "Read file_path line range; prefer read_symbol with symbol_id."
-	readSymbolToolDescription   = "Read symbol_id or symbol_ids (max 10); optional include_callers/include_callees."
-	outlineToolDescription      = "List symbol_ids for one file_path."
-	reindexToolDescription      = "Full reindex after large changes."
-	findCallersToolDescription  = "Find callers by exact name or symbol_id; optional dir/include_tests."
-	mapDirectoryToolDescription = "Definitions and outgoing calls under dir prefix."
-	checkFileToolDescription    = "Syntax-check Go/TS/JS/Python file_path (tree-sitter)."
+	searchToolDescription       = "Search symbols (keywords/name_match); symbol_id + signature."
+	readToolDescription         = "Read file lines; prefer read_symbol."
+	readSymbolToolDescription   = "Read symbol_id(s) max 10; optional callers/callees."
+	outlineToolDescription      = "List symbol_ids in file_path."
+	reindexToolDescription      = "Full reindex."
+	findCallersToolDescription  = "Find callers by name or symbol_id."
+	mapDirectoryToolDescription = "Defs + outgoing calls under dir."
+	checkFileToolDescription    = "Syntax-check Go/TS/JS/Python file."
+	diffImpactToolDescription   = "Git diff → changed symbols + callers; optional base."
 )
 
 type searchInput struct {
-	Query        string `json:"query" jsonschema:"Keywords, or symbol name with name_match."`
-	Limit        int    `json:"limit,omitempty" jsonschema:"Max hits (default 10)."`
-	MatchMode    string `json:"match_mode,omitempty" jsonschema:"FTS and|or (default and)."`
-	NameMatch    string `json:"name_match,omitempty" jsonschema:"exact|contains; omit for FTS."`
-	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"Include test/mock/generated files."`
+	Query        string `json:"query" jsonschema:"Query text."`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Max hits."`
+	MatchMode    string `json:"match_mode,omitempty" jsonschema:"and|or."`
+	NameMatch    string `json:"name_match,omitempty" jsonschema:"exact|contains."`
+	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"Include tests."`
 }
 
 type readInput struct {
-	FilePath  string `json:"file_path" jsonschema:"Repo-relative path."`
-	StartLine int    `json:"start_line" jsonschema:"Start line (1-indexed)."`
-	EndLine   int    `json:"end_line" jsonschema:"End line (inclusive)."`
+	FilePath  string `json:"file_path" jsonschema:"Path."`
+	StartLine int    `json:"start_line" jsonschema:"Start."`
+	EndLine   int    `json:"end_line" jsonschema:"End."`
 }
 
 type readSymbolInput struct {
-	SymbolID       string   `json:"symbol_id,omitempty" jsonschema:"One symbol_id."`
-	SymbolIDs      []string `json:"symbol_ids,omitempty" jsonschema:"Up to 10 symbol_ids."`
-	IncludeCallers bool     `json:"include_callers,omitempty" jsonschema:"Include 1-hop callers."`
-	IncludeCallees bool     `json:"include_callees,omitempty" jsonschema:"Include in-body callees."`
+	SymbolID       string   `json:"symbol_id,omitempty" jsonschema:"symbol_id."`
+	SymbolIDs      []string `json:"symbol_ids,omitempty" jsonschema:"symbol_ids."`
+	IncludeCallers bool     `json:"include_callers,omitempty" jsonschema:"Callers."`
+	IncludeCallees bool     `json:"include_callees,omitempty" jsonschema:"Callees."`
 }
 
 type outlineInput struct {
-	FilePath string `json:"file_path" jsonschema:"Repo-relative path."`
+	FilePath string `json:"file_path" jsonschema:"Path."`
 }
 
 type reindexResult struct {
@@ -58,21 +59,27 @@ type reindexResult struct {
 }
 
 type findCallersInput struct {
-	Name         string `json:"name,omitempty" jsonschema:"Exact callee name."`
-	SymbolID     string `json:"symbol_id,omitempty" jsonschema:"Or parse name from symbol_id."`
-	Dir          string `json:"dir,omitempty" jsonschema:"Optional dir prefix."`
-	Limit        int    `json:"limit,omitempty" jsonschema:"Max hits (default 20)."`
-	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"Include test/mock/generated callers."`
+	Name         string `json:"name,omitempty" jsonschema:"Callee name."`
+	SymbolID     string `json:"symbol_id,omitempty" jsonschema:"symbol_id."`
+	Dir          string `json:"dir,omitempty" jsonschema:"Dir."`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Max hits."`
+	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"Include tests."`
 }
 
 type mapDirectoryInput struct {
-	Dir       string `json:"dir" jsonschema:"Repo-relative dir prefix."`
-	DefLimit  int    `json:"def_limit,omitempty" jsonschema:"Max defs (default 50)."`
-	CallLimit int    `json:"call_limit,omitempty" jsonschema:"Max calls (default 50)."`
+	Dir       string `json:"dir" jsonschema:"Dir."`
+	DefLimit  int    `json:"def_limit,omitempty" jsonschema:"Max defs."`
+	CallLimit int    `json:"call_limit,omitempty" jsonschema:"Max calls."`
 }
 
 type checkFileInput struct {
-	FilePath string `json:"file_path" jsonschema:"Repo-relative path."`
+	FilePath string `json:"file_path" jsonschema:"Path."`
+}
+
+type diffImpactInput struct {
+	Base           string `json:"base,omitempty" jsonschema:"Base ref."`
+	IncludeCallers *bool  `json:"include_callers,omitempty" jsonschema:"Callers (default true)."`
+	IncludeTests   bool   `json:"include_tests,omitempty" jsonschema:"Include tests."`
 }
 
 type toolEnv struct {
@@ -116,6 +123,11 @@ func registerTools(server *mcpsdk.Server, env *toolEnv) {
 		Name:        "map_directory",
 		Description: mapDirectoryToolDescription,
 	}, env.handleMapDirectory)
+
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        "diff_impact",
+		Description: diffImpactToolDescription,
+	}, env.handleDiffImpact)
 
 	registerCheckFileTool(server, env)
 }
@@ -220,6 +232,22 @@ func (e *toolEnv) handleCheckFile(ctx context.Context, _ *mcpsdk.CallToolRequest
 		return nil, nil, mapCheckFileError(err)
 	}
 	return checkFileResult(result)
+}
+
+func (e *toolEnv) handleDiffImpact(ctx context.Context, _ *mcpsdk.CallToolRequest, in diffImpactInput) (*mcpsdk.CallToolResult, any, error) {
+	includeCallers := true
+	if in.IncludeCallers != nil {
+		includeCallers = *in.IncludeCallers
+	}
+	result, err := query.DiffImpact(ctx, e.store, e.coordinator, e.reader.Root(), query.DiffImpactOpts{
+		Base:           in.Base,
+		IncludeCallers: includeCallers,
+		IncludeTests:   in.IncludeTests,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return textResult(FormatDiffImpact(result)), nil, nil
 }
 
 func mapCheckFileError(err error) error {

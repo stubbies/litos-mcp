@@ -336,6 +336,70 @@ func runCheck(args []string) error {
 	return fmt.Errorf("syntax errors in %s", result.FilePath)
 }
 
+func runDiff(args []string) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	rootFlag := fs.String("root", "", "repo root (default: git root or cwd)")
+	base := fs.String("base", "", "git base ref (default: working tree vs HEAD)")
+	includeTests := fs.Bool("include-tests", false, "include test/mock/generated symbols")
+	jsonOut := fs.Bool("json", false, "emit JSON to stdout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	env, err := openRepo(*rootFlag)
+	if err != nil {
+		return err
+	}
+	defer env.close()
+
+	result, err := query.DiffImpact(context.Background(), env.store, env.coordinator, env.root, query.DiffImpactOpts{
+		Base:           *base,
+		IncludeCallers: true,
+		IncludeTests:   *includeTests,
+	})
+	if err != nil {
+		return err
+	}
+	if result.ModifiedSymbols == nil {
+		result.ModifiedSymbols = []query.ImpactedSymbol{}
+	}
+	if result.UnscopedHunks == nil {
+		result.UnscopedHunks = []query.UnscopedHunk{}
+	}
+	if result.DeletedFiles == nil {
+		result.DeletedFiles = []string{}
+	}
+
+	if *jsonOut {
+		return emitJSON(result)
+	}
+	fmt.Printf("base=%s files=%d symbols=%d unscoped=%d deleted=%d\n",
+		result.Base, result.ModifiedFileCount, len(result.ModifiedSymbols),
+		len(result.UnscopedHunks), len(result.DeletedFiles))
+	for _, s := range result.ModifiedSymbols {
+		fmt.Printf("symbol\t%s\t%s\t%d-%d\n", s.SymbolID, s.Kind, s.StartLine, s.EndLine)
+		for _, h := range s.Callers {
+			enclosing := h.EnclosingSymbolID
+			if enclosing == "" {
+				enclosing = h.EnclosingSymbol
+			}
+			fmt.Printf("caller\t%s\t%s:%d\t%s\n", s.SymbolID, h.FilePath, h.Line, enclosing)
+		}
+	}
+	for _, h := range result.UnscopedHunks {
+		if h.StartLine == 0 && h.EndLine == 0 {
+			fmt.Printf("unscoped\t%s\tdeletion\n", h.FilePath)
+			continue
+		}
+		fmt.Printf("unscoped\t%s\t%d-%d\n", h.FilePath, h.StartLine, h.EndLine)
+	}
+	for _, p := range result.DeletedFiles {
+		fmt.Printf("deleted\t%s\n", p)
+	}
+	return nil
+}
+
 func emitJSON(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {

@@ -18,6 +18,7 @@ Usage:
   litos-mcp find-callers NAME [--dir D] [--limit N] [--json]
   litos-mcp map-dir DIR [--json]
   litos-mcp check FILE [--json]
+  litos-mcp diff [--base REF] [--include-tests] [--json]
 
 Query subcommands accept [--root PATH] to override repo discovery.
 Use --json for machine-readable stdout; status messages go to stderr.
@@ -52,6 +53,8 @@ func Run(args []string) error {
 		return runMapDir(args[1:])
 	case "check":
 		return runCheck(args[1:])
+	case "diff":
+		return runDiff(args[1:])
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stderr, usage)
 		return nil
