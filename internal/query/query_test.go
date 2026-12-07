@@ -109,7 +109,7 @@ func TestReadSymbol_RoundTrip(t *testing.T) {
 		t.Fatal("expected 1 search hit")
 	}
 
-	text, err := query.ReadSymbol(ctx, st, reader, hits[0].SymbolID)
+	text, err := query.ReadSymbol(ctx, st, coord, reader, hits[0].SymbolID)
 	if err != nil {
 		t.Fatal(err)
 	}

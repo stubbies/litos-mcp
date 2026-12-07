@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -23,8 +23,13 @@ const (
 	metaKeyLastHydrationMs  = "last_hydration_ms"
 	metaKeyBoundaryIndexer  = "boundary_indexer"
 	metaKeyCallersIndexer   = "callers_indexer"
+	metaKeyGitFingerprint   = "git_fingerprint"
 	defaultDebounce         = 300 * time.Millisecond
+	crawlCooldownInterval     = 30 * time.Second
 )
+
+// ErrIndexedFileMissing indicates a targeted file path no longer exists on disk.
+var ErrIndexedFileMissing = errors.New("indexed file missing on disk")
 
 // SyncStatus summarizes coordinator state for observability.
 type SyncStatus struct {
@@ -57,15 +62,16 @@ type SyncCoordinator struct {
 	ext             Extractor
 	reconcileNeeded bool
 	debounceDur     time.Duration
-	ensureSyncing   atomic.Bool
 
 	watcherMu sync.Mutex
 	pending   map[string]*pathPending
+
+	gitFingerprint   string
+	lastCrawlProbeAt time.Time
 }
 
 type pathPending struct {
-	remove bool
-	timer  *time.Timer
+	timer *time.Timer
 }
 
 // NewSyncCoordinator creates a coordinator for repoRoot backed by st and ext.
@@ -132,6 +138,21 @@ func (c *SyncCoordinator) Hydrate(ctx context.Context) (time.Duration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	finish := func() (time.Duration, error) {
+		elapsed := time.Since(start)
+		c.lastCrawlProbeAt = time.Now()
+		if fp, err := computeGitFingerprint(c.repoRoot); err == nil && fp != "" {
+			c.gitFingerprint = fp
+			if err := c.store.SetMeta(metaKeyGitFingerprint, fp); err != nil {
+				return 0, err
+			}
+		}
+		if err := c.persistSyncMeta(elapsed.Milliseconds()); err != nil {
+			return 0, err
+		}
+		return elapsed, nil
+	}
+
 	// Capability upgrades (and empty post-migration DBs with missing meta) get a
 	// full forced reindex so unchanged mtime/size files are re-extracted with the
 	// active boundary/callers indexers.
@@ -139,11 +160,7 @@ func (c *SyncCoordinator) Hydrate(ctx context.Context) (time.Duration, error) {
 		if _, err := c.reconcileForceLocked(ctx); err != nil {
 			return 0, err
 		}
-		elapsed := time.Since(start)
-		if err := c.persistSyncMeta(elapsed.Milliseconds()); err != nil {
-			return 0, err
-		}
-		return elapsed, nil
+		return finish()
 	}
 
 	if err := c.hydrateStatPass(ctx); err != nil {
@@ -158,22 +175,13 @@ func (c *SyncCoordinator) Hydrate(ctx context.Context) (time.Duration, error) {
 		if _, err := c.reconcileFullLocked(ctx); err != nil {
 			return 0, err
 		}
-		elapsed := time.Since(start)
-		if err := c.persistSyncMeta(elapsed.Milliseconds()); err != nil {
-			return 0, err
-		}
-		return elapsed, nil
+		return finish()
 	}
 
 	if err := c.hydrateBootCrawl(ctx); err != nil {
 		return 0, err
 	}
-
-	elapsed := time.Since(start)
-	if err := c.persistSyncMeta(elapsed.Milliseconds()); err != nil {
-		return 0, err
-	}
-	return elapsed, nil
+	return finish()
 }
 
 func (c *SyncCoordinator) capabilitiesMismatchLocked() bool {
@@ -311,8 +319,8 @@ func (c *SyncCoordinator) removeFileLocked(relPath string) error {
 }
 
 // StartWatcher watches repoRoot with fsnotify, debouncing per-path sync work.
-// Write/create events sync the file; remove/rename events drop it from the index.
-// Watcher errors (including overflow) flag reconcileNeeded for a later full reconcile.
+// Write/create/rename schedule a Stat-based reconcile; remove schedules the same
+// (missing paths are purged). Watcher errors flag reconcileNeeded for PrepareQuery.
 func (c *SyncCoordinator) StartWatcher(ctx context.Context) error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -431,16 +439,22 @@ func (c *SyncCoordinator) handleWatchEvent(_ context.Context, watcher *fsnotify.
 	}
 
 	switch {
-	case event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename):
-		c.schedulePathSync(relPath, true)
-	case event.Has(fsnotify.Write) || event.Has(fsnotify.Create):
-		if !isDir {
-			c.schedulePathSync(relPath, false)
+	case event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) ||
+		event.Has(fsnotify.Write) || event.Has(fsnotify.Create):
+		// Always Stat on flush: Rename may be an atomic editor save (file still exists).
+		if isDir && (event.Has(fsnotify.Write) || event.Has(fsnotify.Create)) {
+			return
 		}
+		c.schedulePathSync(relPath)
 	}
 }
 
-func (c *SyncCoordinator) schedulePathSync(relPath string, remove bool) {
+// SchedulePathSyncForTest records a dirty path without waiting for fsnotify (tests only).
+func (c *SyncCoordinator) SchedulePathSyncForTest(relPath string) {
+	c.schedulePathSync(filepath.ToSlash(relPath))
+}
+
+func (c *SyncCoordinator) schedulePathSync(relPath string) {
 	interval := c.debounceInterval()
 
 	c.watcherMu.Lock()
@@ -451,7 +465,6 @@ func (c *SyncCoordinator) schedulePathSync(relPath string, remove bool) {
 		p = &pathPending{}
 		c.pending[relPath] = p
 	}
-	p.remove = remove
 	if p.timer != nil {
 		p.timer.Stop()
 	}
@@ -462,23 +475,84 @@ func (c *SyncCoordinator) schedulePathSync(relPath string, remove bool) {
 
 func (c *SyncCoordinator) flushPathSync(relPath string) {
 	c.watcherMu.Lock()
-	p, ok := c.pending[relPath]
+	_, ok := c.pending[relPath]
 	if ok {
 		delete(c.pending, relPath)
 	}
-	remove := ok && p.remove
 	c.watcherMu.Unlock()
-
-	ctx := context.Background()
-	if remove {
-		if err := c.RemoveFile(ctx, relPath); err != nil {
-			fmt.Fprintf(os.Stderr, "litos-mcp: fsnotify remove %s: %v\n", relPath, err)
-		}
+	if !ok {
 		return
 	}
-	if err := c.SyncFile(ctx, relPath); err != nil {
+
+	ctx := context.Background()
+	if err := c.reconcilePendingPath(ctx, relPath); err != nil {
 		fmt.Fprintf(os.Stderr, "litos-mcp: fsnotify sync %s: %v\n", relPath, err)
 	}
+}
+
+// FlushPending synchronously drains the watcher dirty queue so queries see fresh state
+// without waiting for the debounce timer.
+func (c *SyncCoordinator) FlushPending(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	c.watcherMu.Lock()
+	paths := make([]string, 0, len(c.pending))
+	for path, p := range c.pending {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		paths = append(paths, path)
+		delete(c.pending, path)
+	}
+	c.watcherMu.Unlock()
+
+	sort.Strings(paths)
+	for _, relPath := range paths {
+		if err := c.reconcilePendingPath(ctx, relPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *SyncCoordinator) reconcilePendingPath(ctx context.Context, relPath string) error {
+	relPath = filepath.ToSlash(relPath)
+	absPath := filepath.Join(c.repoRoot, filepath.FromSlash(relPath))
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return c.removePathOrPrefix(ctx, relPath)
+		}
+		return fmt.Errorf("stat %s: %w", relPath, err)
+	}
+	if info.IsDir() {
+		// Directory events are handled via watches; nothing to extract.
+		return nil
+	}
+	return c.SyncFile(ctx, relPath)
+}
+
+func (c *SyncCoordinator) removePathOrPrefix(ctx context.Context, relPath string) error {
+	relPath = filepath.ToSlash(relPath)
+	if err := c.RemoveFile(ctx, relPath); err != nil {
+		return err
+	}
+	// If a directory was removed, purge all indexed files under that prefix.
+	prefix := relPath + "/"
+	indexed, err := c.store.ListFiles()
+	if err != nil {
+		return fmt.Errorf("list files for prefix remove: %w", err)
+	}
+	for _, meta := range indexed {
+		if strings.HasPrefix(meta.Path, prefix) {
+			if err := c.RemoveFile(ctx, meta.Path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *SyncCoordinator) clearPendingTimers() {
@@ -561,88 +635,194 @@ func (c *SyncCoordinator) reconcileForceLocked(ctx context.Context) (*ReindexRes
 	return result, nil
 }
 
-// SetReconcileNeeded flags the index for a full reconcile on the next EnsureFresh call.
+// SetReconcileNeeded flags the index for a full reconcile on the next PrepareQuery call.
 func (c *SyncCoordinator) SetReconcileNeeded() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reconcileNeeded = true
 }
 
-// EnsureFresh kicks off a non-blocking background sync when the index may be stale.
-// Search and other hot paths call this before querying FTS; they proceed on the current index.
-// If reconcileNeeded is set, a full reconcile runs; otherwise only indexed paths with stat mismatches are synced.
-func (c *SyncCoordinator) EnsureFresh(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
+// PrepareQuery synchronously drains pending watcher events, checks git mutation,
+// and runs a full reconcile when reconcileNeeded is set. Query paths must call this
+// before reading SQLite so agents observe read-your-own-writes consistency.
+func (c *SyncCoordinator) PrepareQuery(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.FlushPending(ctx); err != nil {
+		return err
 	}
 
 	c.mu.Lock()
 	needFull := c.reconcileNeeded
 	c.mu.Unlock()
-
 	if needFull {
-		c.spawnEnsureSync(func(ctx context.Context) error {
-			_, err := c.ReconcileFull(ctx)
+		if _, err := c.ReconcileFull(ctx); err != nil {
 			return err
-		})
-		return
+		}
 	}
 
-	stale, err := c.hasStalePaths()
+	if err := c.syncGitFingerprint(ctx); err != nil {
+		return err
+	}
+	return c.maybeCrawlProbe(ctx)
+}
+
+// EnsureFresh is retained for callers/tests; it now blocks via PrepareQuery.
+func (c *SyncCoordinator) EnsureFresh(ctx context.Context) {
+	if err := c.PrepareQuery(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "litos-mcp: prepare query: %v\n", err)
+	}
+}
+
+// EnsureFileFresh stats a single file and synchronously reindexes or purges it when stale.
+func (c *SyncCoordinator) EnsureFileFresh(ctx context.Context, relPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	relPath = filepath.ToSlash(relPath)
+	absPath := filepath.Join(c.repoRoot, filepath.FromSlash(relPath))
+	info, err := os.Stat(absPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "litos-mcp: ensure fresh stat check: %v\n", err)
-		return
+		if os.IsNotExist(err) {
+			if rmErr := c.RemoveFile(ctx, relPath); rmErr != nil {
+				return rmErr
+			}
+			return fmt.Errorf("%w: %s", ErrIndexedFileMissing, relPath)
+		}
+		return fmt.Errorf("stat %s: %w", relPath, err)
+	}
+	if info.IsDir() {
+		return nil
+	}
+	mtimeNs := info.ModTime().UnixNano()
+	size := info.Size()
+	stale, err := c.store.IsStale(relPath, mtimeNs, size)
+	if err != nil {
+		return err
 	}
 	if !stale {
-		return
+		return nil
 	}
-
-	c.spawnEnsureSync(func(ctx context.Context) error {
-		return c.quickHydrate(ctx)
-	})
+	return c.SyncFile(ctx, relPath)
 }
 
-func (c *SyncCoordinator) spawnEnsureSync(fn func(context.Context) error) {
-	if !c.ensureSyncing.CompareAndSwap(false, true) {
-		return
+// EnsureCandidatesFresh stats the given candidate file paths and syncs/purges any that
+// differ from the index. refreshed is true when at least one path was rewritten.
+func (c *SyncCoordinator) EnsureCandidatesFresh(ctx context.Context, paths []string) (refreshed bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	go func() {
-		defer c.ensureSyncing.Store(false)
-		if err := fn(context.Background()); err != nil {
-			fmt.Fprintf(os.Stderr, "litos-mcp: ensure fresh: %v\n", err)
+	seen := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		relPath := filepath.ToSlash(strings.TrimSpace(raw))
+		if relPath == "" {
+			continue
 		}
-	}()
-}
+		if _, ok := seen[relPath]; ok {
+			continue
+		}
+		seen[relPath] = struct{}{}
 
-func (c *SyncCoordinator) hasStalePaths() (bool, error) {
-	indexed, err := c.store.ListFiles()
-	if err != nil {
-		return false, fmt.Errorf("list indexed files: %w", err)
-	}
-	for _, meta := range indexed {
-		absPath := filepath.Join(c.repoRoot, filepath.FromSlash(meta.Path))
+		absPath := filepath.Join(c.repoRoot, filepath.FromSlash(relPath))
 		info, err := os.Stat(absPath)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return true, nil
+				meta, ok, metaErr := c.store.GetFileMeta(relPath)
+				if metaErr != nil {
+					return refreshed, metaErr
+				}
+				if ok {
+					if err := c.RemoveFile(ctx, meta.Path); err != nil {
+						return refreshed, err
+					}
+					refreshed = true
+				}
+				continue
 			}
-			return false, fmt.Errorf("stat %s: %w", meta.Path, err)
+			return refreshed, fmt.Errorf("stat %s: %w", relPath, err)
+		}
+		if info.IsDir() {
+			continue
 		}
 		mtimeNs := info.ModTime().UnixNano()
 		size := info.Size()
-		if meta.MtimeNs != mtimeNs || meta.Size != size {
-			return true, nil
+		stale, err := c.store.IsStale(relPath, mtimeNs, size)
+		if err != nil {
+			return refreshed, err
 		}
+		if !stale {
+			continue
+		}
+		if err := c.SyncFile(ctx, relPath); err != nil {
+			return refreshed, err
+		}
+		refreshed = true
 	}
-	return false, nil
+	return refreshed, nil
 }
 
-func (c *SyncCoordinator) quickHydrate(ctx context.Context) error {
+func (c *SyncCoordinator) syncGitFingerprint(ctx context.Context) error {
+	fp, err := computeGitFingerprint(c.repoRoot)
+	if err != nil {
+		return err
+	}
+	if fp == "" {
+		return nil // not a git repo
+	}
+
+	c.mu.Lock()
+	cached := c.gitFingerprint
+	c.mu.Unlock()
+
+	if cached == "" {
+		if v, ok, err := c.store.GetMeta(metaKeyGitFingerprint); err != nil {
+			return err
+		} else if ok {
+			cached = v
+			c.mu.Lock()
+			c.gitFingerprint = v
+			c.mu.Unlock()
+		}
+	}
+
+	if cached == fp {
+		return nil
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.hydrateStatPass(ctx); err != nil {
 		return err
 	}
+	if err := c.hydrateBootCrawl(ctx); err != nil {
+		return err
+	}
+	c.gitFingerprint = fp
+	c.lastCrawlProbeAt = time.Now()
+	if err := c.store.SetMeta(metaKeyGitFingerprint, fp); err != nil {
+		return err
+	}
+	return c.persistSyncMeta(-1)
+}
+
+func (c *SyncCoordinator) maybeCrawlProbe(ctx context.Context) error {
+	c.mu.Lock()
+	last := c.lastCrawlProbeAt
+	c.mu.Unlock()
+	if !last.IsZero() && time.Since(last) < crawlCooldownInterval {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.lastCrawlProbeAt.IsZero() && time.Since(c.lastCrawlProbeAt) < crawlCooldownInterval {
+		return nil
+	}
+	if err := c.hydrateBootCrawl(ctx); err != nil {
+		return err
+	}
+	c.lastCrawlProbeAt = time.Now()
 	return c.persistSyncMeta(-1)
 }
 

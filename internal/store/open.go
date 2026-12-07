@@ -98,14 +98,33 @@ func OpenMemory() (*Store, error) {
 }
 
 func openExisting(dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite database: %w", err)
+	// modernc applies _pragma= on each new connection; also set via Exec for clarity.
+	absPath := dbPath
+	if !filepath.IsAbs(absPath) {
+		if a, err := filepath.Abs(absPath); err == nil {
+			absPath = a
+		}
 	}
+	dsn := "file://" + filepath.ToSlash(absPath) + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, wrapBusy(fmt.Errorf("open sqlite database: %w", err))
+	}
+
+	// Serialize writers within a process; WAL still allows concurrent readers across processes.
+	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("enable WAL mode: %w", err)
+		return nil, wrapBusy(fmt.Errorf("enable WAL mode: %w", err))
+	}
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		_ = db.Close()
+		return nil, wrapBusy(fmt.Errorf("set busy_timeout: %w", err))
+	}
+	if _, err := db.Exec("PRAGMA synchronous=NORMAL"); err != nil {
+		_ = db.Close()
+		return nil, wrapBusy(fmt.Errorf("set synchronous=NORMAL: %w", err))
 	}
 
 	if err := probeFTS5(db); err != nil {
@@ -118,7 +137,7 @@ func openExisting(dbPath string) (*Store, error) {
 
 func rebuildCache(repoRoot, dbPath string) (*Store, error) {
 	if _, err := RemoveCache(repoRoot); err != nil {
-		return nil, err
+		return nil, wrapBusy(err)
 	}
 	st, err := openExisting(dbPath)
 	if err != nil {
@@ -127,11 +146,11 @@ func rebuildCache(repoRoot, dbPath string) (*Store, error) {
 	st.rebuilt = true
 	if err := st.initSchema(); err != nil {
 		_ = st.Close()
-		return nil, err
+		return nil, wrapBusy(err)
 	}
 	if err := st.setUserVersion(SchemaVersion); err != nil {
 		_ = st.Close()
-		return nil, err
+		return nil, wrapBusy(err)
 	}
 	return st, nil
 }
@@ -189,4 +208,29 @@ func isCorruptOrNotADB(err error) bool {
 		strings.Contains(msg, "malformed") ||
 		strings.Contains(msg, "not a database") ||
 		strings.Contains(msg, "sqlite_notadb")
+}
+
+// IsBusy reports whether err is (or wraps) SQLITE_BUSY / SQLITE_LOCKED.
+func IsBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		switch se.Code() & 0xff {
+		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database is locked")
+}
+
+func wrapBusy(err error) error {
+	if err == nil || !IsBusy(err) {
+		return err
+	}
+	return fmt.Errorf("%w (database busy; stop concurrent litos-mcp serve/init and retry)", err)
 }

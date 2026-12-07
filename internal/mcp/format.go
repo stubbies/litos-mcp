@@ -109,6 +109,11 @@ func FormatSymbolSlices(slices []query.SymbolSlice) string {
 			continue
 		}
 		fmt.Fprintf(&b, "=== %s (L%d-%d) ===\n", s.SymbolID, s.StartLine, s.EndLine)
+		if s.Recovered && s.RequestedSymbolID != "" && s.RequestedSymbolID != s.SymbolID {
+			fmt.Fprintf(&b, "note: symbol_id updated (was %s)\n", s.RequestedSymbolID)
+		} else if s.Recovered && s.RequestedSymbolID != "" {
+			fmt.Fprintf(&b, "note: symbol_id resolved at L%d-%d (requested %s)\n", s.StartLine, s.EndLine, s.RequestedSymbolID)
+		}
 		b.WriteString(s.Source)
 		if !strings.HasSuffix(s.Source, "\n") {
 			b.WriteByte('\n')

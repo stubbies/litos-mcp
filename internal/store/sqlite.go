@@ -9,8 +9,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
+)
+
+const (
+	busyRetryAttempts = 50
+	busyRetryDelay    = 100 * time.Millisecond
 )
 
 const CacheDBName = ".lcn_cache.db"
@@ -96,9 +102,27 @@ func RemoveCache(repoRoot string) (removed []string, err error) {
 	return removed, nil
 }
 
+func (s *Store) withBusyRetry(op func() error) error {
+	var err error
+	for attempt := 0; attempt < busyRetryAttempts; attempt++ {
+		err = op()
+		if err == nil || !IsBusy(err) {
+			return err
+		}
+		time.Sleep(busyRetryDelay)
+	}
+	return wrapBusy(err)
+}
+
 // UpsertFile atomically replaces symbols, call sites, and imports for a file and updates file metadata.
 // One transaction per file: DELETE existing rows → INSERT symbols → INSERT call sites → INSERT imports → upsert files row.
 func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []CallSiteRecord, imports []FileImport) error {
+	return s.withBusyRetry(func() error {
+		return s.upsertFileOnce(meta, symbols, callSites, imports)
+	})
+}
+
+func (s *Store) upsertFileOnce(meta FileMeta, symbols []SymbolRecord, callSites []CallSiteRecord, imports []FileImport) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -223,6 +247,12 @@ func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []Ca
 
 // RemoveFile deletes all symbols and the files row for a path no longer on disk.
 func (s *Store) RemoveFile(path string) error {
+	return s.withBusyRetry(func() error {
+		return s.removeFileOnce(path)
+	})
+}
+
+func (s *Store) removeFileOnce(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -301,14 +331,16 @@ func (s *Store) ListFiles() ([]FileMeta, error) {
 
 // SetMeta stores a key/value pair in the meta table.
 func (s *Store) SetMeta(key, value string) error {
-	_, err := s.db.Exec(`
-		INSERT INTO meta (key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, key, value)
-	if err != nil {
-		return fmt.Errorf("set meta %q: %w", key, err)
-	}
-	return nil
+	return s.withBusyRetry(func() error {
+		_, err := s.db.Exec(`
+			INSERT INTO meta (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		`, key, value)
+		if err != nil {
+			return fmt.Errorf("set meta %q: %w", key, err)
+		}
+		return nil
+	})
 }
 
 // GetMeta returns the value for key, or false if absent.
@@ -1057,9 +1089,9 @@ func scanSymbolRow(scanner interface {
 
 // GetSymbolByID looks up a symbol by its stable symbol_id string.
 // Resolution cascade:
-//  1. Exact match on (file_path, kind, scope, name, ordinal)
-//  2. Scope-agnostic match on (file_path, kind, name) when unique in the file
-//  3. Legacy #start_line fallback: nearest (file_path, name) match
+//  1. When a legacy #start_line hint is present: nearest (file_path, name) match
+//  2. Exact match on (file_path, kind, scope, name, ordinal)
+//  3. Scope-agnostic match on (file_path, kind, name) when unique in the file
 func (s *Store) GetSymbolByID(id string) (SymbolRecord, error) {
 	key, err := ParseSymbolID(id)
 	if err != nil {
@@ -1070,7 +1102,18 @@ func (s *Store) GetSymbolByID(id string) (SymbolRecord, error) {
 		ordinal = 1
 	}
 
-	// 1. Exact structural match.
+	// 1. Legacy start_line fuzzy match first so shifted lines recover after edits.
+	if key.StartLine > 0 {
+		rec, err := s.getSymbolLegacyLine(key.FilePath, key.Kind, key.Name, key.StartLine)
+		if err == nil {
+			return rec, nil
+		}
+		if !errors.Is(err, ErrSymbolNotFound) {
+			return SymbolRecord{}, err
+		}
+	}
+
+	// 2. Exact structural match.
 	rec, err := s.getSymbolExact(key.FilePath, key.Kind, key.Scope, key.Name, ordinal)
 	if err == nil {
 		return rec, nil
@@ -1079,24 +1122,13 @@ func (s *Store) GetSymbolByID(id string) (SymbolRecord, error) {
 		return SymbolRecord{}, err
 	}
 
-	// 2. Scope-agnostic unique match in file.
+	// 3. Scope-agnostic unique match in file.
 	rec, err = s.getSymbolScopeAgnostic(key.FilePath, key.Kind, key.Name)
 	if err == nil {
 		return rec, nil
 	}
 	if !errors.Is(err, ErrSymbolNotFound) {
 		return SymbolRecord{}, err
-	}
-
-	// 3. Legacy start_line fuzzy fallback.
-	if key.StartLine > 0 {
-		rec, err = s.getSymbolLegacyLine(key.FilePath, key.Kind, key.Name, key.StartLine)
-		if err == nil {
-			return rec, nil
-		}
-		if !errors.Is(err, ErrSymbolNotFound) {
-			return SymbolRecord{}, err
-		}
 	}
 
 	return SymbolRecord{}, fmt.Errorf("%w: %s", ErrSymbolNotFound, id)

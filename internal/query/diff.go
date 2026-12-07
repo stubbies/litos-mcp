@@ -62,6 +62,12 @@ func DiffImpact(ctx context.Context, st *store.Store, coord *index.SyncCoordinat
 		return DiffImpactResult{}, fmt.Errorf("repo root is required")
 	}
 
+	if coord != nil {
+		if err := coord.PrepareQuery(ctx); err != nil {
+			return DiffImpactResult{}, err
+		}
+	}
+
 	changes, err := gitdiff.ChangedSpans(ctx, repoRoot, opts.Base)
 	if err != nil {
 		return DiffImpactResult{}, err

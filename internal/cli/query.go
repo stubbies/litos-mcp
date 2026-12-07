@@ -120,7 +120,7 @@ func runReadSymbol(args []string) error {
 
 	// Preserve single-ID raw text output when no 1-hop flags are set.
 	if len(ids) == 1 && !*includeCallers && !*includeCallees && !*jsonOut {
-		text, err := query.ReadSymbol(context.Background(), env.store, env.reader, ids[0])
+		text, err := query.ReadSymbol(context.Background(), env.store, env.coordinator, env.reader, ids[0])
 		if err != nil {
 			return mapQuerySymbolError(ids[0], err)
 		}

@@ -8,7 +8,21 @@ Deep internals for contributors. Product usage lives in [README.md](../README.md
 2. **Extract** — primary extractor is Universal Ctags when JSON output is available; otherwise the pure-Go regex extractor (Go / TS/JS / Python).
 3. **Refine (optional)** — with `-tags treesitter`, AST refinement fills `start_byte` / `end_byte`, receiver/class `scope`, and 1-line `signature` slices.
 4. **Upsert** — per-file replace into SQLite: `symbols`, `call_sites`, `file_imports`, plus FTS5 external-content sync via triggers.
-5. **Serve** — `litos-mcp serve` hydrates on boot, watches with `fsnotify`, and runs a cheap staleness check before search.
+5. **Serve** — `litos-mcp serve` hydrates on boot, watches with `fsnotify`, and runs **synchronous** freshness gates on every query (`PrepareQuery`) so agents observe read-your-own-writes consistency even with 0ms delay after edits.
+
+## Index freshness (zero-stale)
+
+Query paths never proceed on a debounce-stale snapshot. Layers:
+
+| Layer | Mechanism | Hot-path cost (clean) |
+|-------|-----------|------------------------|
+| 1 | `FlushPending` drains the fsnotify dirty set before any MCP/CLI query (Rename is Stat-reconciled, not blind-deleted) | empty drain ≪1ms |
+| 2 | `EnsureFileFresh` (`os.Stat` + optional single-file reindex) on `outline_file` / `read_symbol`; slice sanity guard forces one reindex retry | ~2µs Stat; ~1–5ms if dirty |
+| 3 | Post-query candidate `os.Stat` on search/callers/map hits; one SQLite re-query if any path refreshed | ≤30 Stats |
+| 4 | Git fingerprint (`HEAD` / resolved ref / `index` / `packed-refs`, no git subprocess); delta reconcile on change; 30s crawl probe for new untracked files | ~0.1ms fingerprint |
+| 5 | Legacy `#start_line` nearest-line recovery + MCP `note:` when `symbol_id`/lines update; SQLite `WAL` + `busy_timeout=5000` + write retries |
+
+`reindex_index` remains an emergency full reconcile override, not a normal post-`git pull` step.
 
 ## Indexers
 
@@ -32,9 +46,9 @@ Canonical forms (line-independent):
 
 `GetSymbolByID` resolves:
 
-1. Exact structural match
-2. Scope-agnostic unique match in the file
-3. Legacy `{file}#{kind}#{name}#{start_line}` nearest-line fallback
+1. Legacy `{file}#{kind}#{name}#{start_line}` nearest-line match when a line hint is present (recovers after edits that shift lines)
+2. Exact structural match on `(file_path, kind, scope, name, ordinal)`
+3. Scope-agnostic unique match in the file
 
 `scope` is structural (receiver / class). Preceding `//` / `#` comments live in `doc_comment`, not `scope`.
 

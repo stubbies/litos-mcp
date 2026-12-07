@@ -453,7 +453,7 @@ func TestSyncCoordinator_WatcherOverflowSetsReconcileNeeded(t *testing.T) {
 	}
 }
 
-func TestSyncCoordinator_EnsureFreshTriggersFullReconcile(t *testing.T) {
+func TestSyncCoordinator_PrepareQueryTriggersFullReconcile(t *testing.T) {
 	root := t.TempDir()
 	writeGoFile(t, root, "main.go", "package main\n\nfunc main() {}\n")
 
@@ -467,23 +467,20 @@ func TestSyncCoordinator_EnsureFreshTriggersFullReconcile(t *testing.T) {
 	coord.SetReconcileNeeded()
 
 	ctx := context.Background()
-	coord.EnsureFresh(ctx)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		status, err := coord.Status(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !status.ReconcileNeeded && status.Files > 0 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	if err := coord.PrepareQuery(ctx); err != nil {
+		t.Fatalf("PrepareQuery: %v", err)
 	}
-	t.Fatal("EnsureFresh did not complete full reconcile within timeout")
+
+	status, err := coord.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ReconcileNeeded || status.Files == 0 {
+		t.Fatalf("expected full reconcile; status=%+v", status)
+	}
 }
 
-func TestSyncCoordinator_EnsureFreshHydratesStaleFile(t *testing.T) {
+func TestSyncCoordinator_FlushPendingSyncsDirtyFile(t *testing.T) {
 	root := t.TempDir()
 	writeGoFile(t, root, "main.go", "package main\n\nfunc Original() {}\n")
 
@@ -502,21 +499,59 @@ func TestSyncCoordinator_EnsureFreshHydratesStaleFile(t *testing.T) {
 	}
 
 	writeGoFile(t, root, "main.go", "package main\n\nfunc Updated() {}\n")
-
-	coord.EnsureFresh(ctx)
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		hits, err := st.Search("Updated", 10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(hits) == 1 && hits[0].Symbol == "Updated" {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Simulate a watcher event without waiting for debounce.
+	coord.SchedulePathSyncForTest("main.go")
+	if err := coord.FlushPending(ctx); err != nil {
+		t.Fatalf("FlushPending: %v", err)
 	}
-	t.Fatal("EnsureFresh did not sync stale file within timeout")
+
+	hits, err := st.Search("Updated", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Symbol != "Updated" {
+		t.Fatalf("FlushPending did not sync dirty file: %+v", hits)
+	}
+}
+
+func TestSyncCoordinator_RenameReconcilesExistingFile(t *testing.T) {
+	root := t.TempDir()
+	writeGoFile(t, root, "main.go", "package main\n\nfunc Before() {}\n")
+
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ext := index.NewRegexExtractor()
+	coord := index.NewSyncCoordinator(root, st, ext)
+	ctx := context.Background()
+	if _, err := index.Reindex(ctx, root, st, ext); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := filepath.Join(root, "main.go.tmp")
+	if err := os.WriteFile(tmp, []byte("package main\n\nfunc AfterRename() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(root, "main.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomic save surfaces as Rename; flush must Stat and reindex, not purge.
+	coord.SchedulePathSyncForTest("main.go")
+	if err := coord.FlushPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.Search("AfterRename", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("rename reconcile missing symbol: %+v", hits)
+	}
 }
 
 func TestSyncCoordinator_SyncFileUpdatesCallSites(t *testing.T) {

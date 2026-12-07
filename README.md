@@ -54,7 +54,7 @@ go build -o bin/litos-mcp ./cmd/litos-mcp
 CGO_ENABLED=1 go build -tags treesitter -o bin/litos-mcp ./cmd/litos-mcp
 ```
 
-Caches auto-migrate on schema bumps; `.lcn_cache.db*` is appended to `.git/info/exclude` when not already ignored. Manual `clean --reindex` is rarely required.
+Caches auto-migrate on schema bumps; `.lcn_cache.db*` is appended to `.git/info/exclude` when not already ignored. Index freshness is synchronous on every query (watcher flush, per-file JIT, candidate verify, git HEAD/index fingerprint)—manual `reindex_index` / `clean --reindex` is an emergency override, not required after ordinary edits or `git pull`.
 
 ## 10-second MCP config
 
@@ -139,7 +139,7 @@ src/billing/billing.go#function#ProcessPayment L56-82 | func ProcessPayment(...)
 | `map_directory` | Defs + outgoing calls under a prefix |
 | `diff_impact` | Git hunks → symbols + callers |
 | `check_file` | Tree-sitter syntax (treesitter builds only) |
-| `reindex_index` | Full rebuild after large tree moves |
+| `reindex_index` | Emergency full rebuild (normal edits / `git pull` / checkout are auto-synced) |
 | `read_file_lines` | Fallback slice by path + lines |
 
 Also: resource `litos://index/status`, prompt `code_discovery_workflow`.

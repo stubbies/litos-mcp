@@ -22,14 +22,21 @@ type SearchOpts struct {
 	Dir          string
 }
 
+func prepareQuery(ctx context.Context, coord *index.SyncCoordinator) error {
+	if coord == nil {
+		return nil
+	}
+	return coord.PrepareQuery(ctx)
+}
+
 // Search runs an FTS or name-match search against the symbol index.
 func Search(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, opts SearchOpts) ([]store.SearchHit, error) {
 	if opts.Query == "" {
 		return []store.SearchHit{}, nil
 	}
 
-	if coord != nil {
-		coord.EnsureFresh(ctx)
+	if err := prepareQuery(ctx, coord); err != nil {
+		return nil, err
 	}
 
 	limit := opts.Limit
@@ -37,17 +44,43 @@ func Search(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, 
 		limit = 10
 	}
 
-	hits, err := st.SearchWithOptions(opts.Query, limit, store.SearchOptions{
-		MatchMode:    opts.MatchMode,
-		NameMatch:    opts.NameMatch,
-		IncludeTests: opts.IncludeTests,
-		Dir:          opts.Dir,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("search index: %w", err)
+	run := func() ([]store.SearchHit, error) {
+		hits, err := st.SearchWithOptions(opts.Query, limit, store.SearchOptions{
+			MatchMode:    opts.MatchMode,
+			NameMatch:    opts.NameMatch,
+			IncludeTests: opts.IncludeTests,
+			Dir:          opts.Dir,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("search index: %w", err)
+		}
+		if hits == nil {
+			hits = []store.SearchHit{}
+		}
+		return hits, nil
 	}
-	if hits == nil {
-		hits = []store.SearchHit{}
+
+	hits, err := run()
+	if err != nil {
+		return nil, err
+	}
+	if coord == nil {
+		return hits, nil
+	}
+
+	paths := make([]string, 0, len(hits))
+	for _, h := range hits {
+		paths = append(paths, h.FilePath)
+	}
+	refreshed, err := coord.EnsureCandidatesFresh(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+	if refreshed {
+		hits, err = run()
+		if err != nil {
+			return nil, err
+		}
 	}
 	return hits, nil
 }
@@ -58,8 +91,16 @@ func Outline(ctx context.Context, st *store.Store, coord *index.SyncCoordinator,
 		return nil, fmt.Errorf("file_path is required")
 	}
 
+	if err := prepareQuery(ctx, coord); err != nil {
+		return nil, err
+	}
 	if coord != nil {
-		coord.EnsureFresh(ctx)
+		if err := coord.EnsureFileFresh(ctx, filePath); err != nil {
+			if errors.Is(err, index.ErrIndexedFileMissing) {
+				return []store.OutlineEntry{}, nil
+			}
+			return nil, err
+		}
 	}
 
 	symbols, err := st.ListSymbolsByFile(filePath)
@@ -87,33 +128,35 @@ type ReadSymbolsOpts struct {
 
 // SymbolSlice is one resolved symbol body plus optional caller/callee context.
 type SymbolSlice struct {
-	SymbolID  string                    `json:"symbol_id"`
-	FilePath  string                    `json:"file_path,omitempty"`
-	StartLine int                       `json:"start_line,omitempty"`
-	EndLine   int                       `json:"end_line,omitempty"`
-	Signature string                    `json:"signature,omitempty"`
-	Source    string                    `json:"source,omitempty"`
-	Callers   []store.CallerHit         `json:"callers,omitempty"`
-	Callees   []store.OutgoingCallEntry `json:"callees,omitempty"`
-	Error     string                    `json:"error,omitempty"`
+	SymbolID          string                    `json:"symbol_id"`
+	RequestedSymbolID string                    `json:"requested_symbol_id,omitempty"`
+	Recovered         bool                      `json:"recovered,omitempty"`
+	FilePath          string                    `json:"file_path,omitempty"`
+	StartLine         int                       `json:"start_line,omitempty"`
+	EndLine           int                       `json:"end_line,omitempty"`
+	Signature         string                    `json:"signature,omitempty"`
+	Source            string                    `json:"source,omitempty"`
+	Callers           []store.CallerHit         `json:"callers,omitempty"`
+	Callees           []store.OutgoingCallEntry `json:"callees,omitempty"`
+	Error             string                    `json:"error,omitempty"`
 }
 
 // ReadSymbol returns the source text for an indexed symbol.
-func ReadSymbol(_ context.Context, st *store.Store, reader *read.Reader, symbolID string) (string, error) {
-	if symbolID == "" {
-		return "", fmt.Errorf("symbol_id is required")
+func ReadSymbol(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, reader *read.Reader, symbolID string) (string, error) {
+	slices, err := ReadSymbols(ctx, st, coord, reader, ReadSymbolsOpts{SymbolIDs: []string{symbolID}})
+	if len(slices) == 1 && slices[0].Error == "" && err == nil {
+		return slices[0].Source, nil
 	}
-
-	sym, err := st.GetSymbolByID(symbolID)
 	if err != nil {
 		return "", err
 	}
-
-	text, err := reader.ReadSymbol(sym)
-	if err != nil {
-		return "", err
+	if len(slices) == 0 {
+		return "", store.ErrSymbolNotFound
 	}
-	return text, nil
+	if _, perr := store.ParseSymbolID(symbolID); perr != nil {
+		return "", perr
+	}
+	return "", store.ErrSymbolNotFound
 }
 
 // ReadSymbols resolves and reads up to MaxReadSymbols symbol IDs, optionally attaching
@@ -140,8 +183,8 @@ func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 		return nil, fmt.Errorf("symbol_ids exceeds maximum of %d", MaxReadSymbols)
 	}
 
-	if coord != nil {
-		coord.EnsureFresh(ctx)
+	if err := prepareQuery(ctx, coord); err != nil {
+		return nil, err
 	}
 
 	callerLimit := opts.CallerLimit
@@ -154,7 +197,27 @@ func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 	successes := 0
 
 	for _, id := range ids {
-		slice := SymbolSlice{SymbolID: id}
+		slice := SymbolSlice{SymbolID: id, RequestedSymbolID: id}
+
+		key, parseErr := store.ParseSymbolID(id)
+		if parseErr != nil {
+			slice.Error = fmt.Sprintf("invalid symbol id: %v", parseErr)
+			out = append(out, slice)
+			continue
+		}
+
+		if coord != nil {
+			if err := coord.EnsureFileFresh(ctx, key.FilePath); err != nil {
+				if errors.Is(err, index.ErrIndexedFileMissing) {
+					slice.Error = fmt.Sprintf("file not found: %s", key.FilePath)
+					out = append(out, slice)
+					continue
+				}
+				slice.Error = err.Error()
+				out = append(out, slice)
+				continue
+			}
+		}
 
 		sym, err := st.GetSymbolByID(id)
 		if err != nil {
@@ -169,19 +232,20 @@ func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 			continue
 		}
 
+		text, sym, recovered, err := readSymbolWithSanity(ctx, st, coord, reader, id, sym)
+		if err != nil {
+			slice.Error = err.Error()
+			out = append(out, slice)
+			continue
+		}
+
 		canonical := store.FormatSymbolID(sym)
 		slice.SymbolID = canonical
 		slice.FilePath = sym.FilePath
 		slice.StartLine = sym.StartLine
 		slice.EndLine = sym.EndLine
 		slice.Signature = sym.Signature
-
-		text, err := reader.ReadSymbol(sym)
-		if err != nil {
-			slice.Error = err.Error()
-			out = append(out, slice)
-			continue
-		}
+		slice.Recovered = recovered || canonical != id || (key.StartLine > 0 && key.StartLine != sym.StartLine)
 		if totalBytes+len(text) > read.MaxResponseBytes {
 			return nil, read.ErrResponseTooLarge
 		}
@@ -236,6 +300,93 @@ func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 	return out, nil
 }
 
+func readSymbolWithSanity(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, reader *read.Reader, id string, sym store.SymbolRecord) (string, store.SymbolRecord, bool, error) {
+	text, err := reader.ReadSymbol(sym)
+	if err != nil {
+		return "", sym, false, err
+	}
+	if symbolSliceSane(sym, text) {
+		return text, sym, false, nil
+	}
+	if coord == nil {
+		return "", sym, false, fmt.Errorf("symbol slice mismatch for %s (index may be stale)", id)
+	}
+	if err := coord.SyncFile(ctx, sym.FilePath); err != nil {
+		return "", sym, false, err
+	}
+	sym2, err := st.GetSymbolByID(id)
+	if err != nil {
+		return "", sym, false, err
+	}
+	text2, err := reader.ReadSymbol(sym2)
+	if err != nil {
+		return "", sym2, false, err
+	}
+	if !symbolSliceSane(sym2, text2) {
+		return "", sym2, false, fmt.Errorf("symbol slice mismatch for %s after reindex", store.FormatSymbolID(sym2))
+	}
+	return text2, sym2, true, nil
+}
+
+// symbolSliceSane checks that the on-disk slice still looks like the indexed symbol.
+func symbolSliceSane(sym store.SymbolRecord, text string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	first := firstNonEmptyLine(text)
+	// Strip leading "N\t" line prefixes from read.Reader output.
+	if tab := strings.IndexByte(first, '\t'); tab >= 0 && isAllDigits(first[:tab]) {
+		first = first[tab+1:]
+	}
+	if sym.Signature != "" {
+		sig := strings.TrimSpace(sym.Signature)
+		if strings.Contains(first, sig) || strings.HasPrefix(strings.TrimSpace(first), trimSigPrefix(sig)) {
+			return true
+		}
+		// Signature may span; accept name presence with signature fragment.
+		if strings.Contains(text, sym.Name) && strings.Contains(text, trimSigPrefix(sig)) {
+			return true
+		}
+	}
+	if !strings.Contains(first, sym.Name) && !strings.Contains(text, sym.Name) {
+		return false
+	}
+	if sym.Scope != "" && !strings.Contains(first, sym.Scope) && !strings.Contains(text, sym.Scope) {
+		// Scope may be receiver type only present on the def line in Go; require name at least.
+		return strings.Contains(first, sym.Name)
+	}
+	return strings.Contains(first, sym.Name) || strings.Contains(text, sym.Name)
+}
+
+func firstNonEmptyLine(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+func trimSigPrefix(sig string) string {
+	sig = strings.TrimSpace(sig)
+	if len(sig) > 40 {
+		return sig[:40]
+	}
+	return sig
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // FindCallersOpts configures a callee caller lookup.
 type FindCallersOpts struct {
 	Name         string
@@ -256,10 +407,19 @@ var ErrNoCallers = errors.New("no callers found")
 
 // FindCallers returns indexed call sites for a callee by exact name.
 func FindCallers(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, opts FindCallersOpts) (FindCallersResult, error) {
+	if err := prepareQuery(ctx, coord); err != nil {
+		return FindCallersResult{}, err
+	}
+
 	name := strings.TrimSpace(opts.Name)
 	var target *store.SymbolRecord
 
 	if opts.SymbolID != "" {
+		if coord != nil {
+			if key, err := store.ParseSymbolID(opts.SymbolID); err == nil {
+				_ = coord.EnsureFileFresh(ctx, key.FilePath)
+			}
+		}
 		rec, err := st.GetSymbolByID(opts.SymbolID)
 		if err == nil {
 			target = &rec
@@ -279,40 +439,63 @@ func FindCallers(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 		return FindCallersResult{}, fmt.Errorf("name or symbol_id is required")
 	}
 
-	if coord != nil {
-		coord.EnsureFresh(ctx)
-	}
-
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 20
 	}
 
-	if target == nil {
-		if rec, ok, err := st.LookupUniqueSymbolByName(name); err != nil {
-			return FindCallersResult{}, err
-		} else if ok {
-			target = &rec
+	run := func() (FindCallersResult, error) {
+		t := target
+		if t == nil {
+			if rec, ok, err := st.LookupUniqueSymbolByName(name); err != nil {
+				return FindCallersResult{}, err
+			} else if ok {
+				t = &rec
+			}
 		}
+		hits, err := st.FindCallersWithOptions(store.FindCallersOptions{
+			Name:         name,
+			Dir:          opts.Dir,
+			Limit:        limit,
+			IncludeTests: opts.IncludeTests,
+			Target:       t,
+		})
+		if err != nil {
+			return FindCallersResult{}, fmt.Errorf("find callers: %w", err)
+		}
+		if hits == nil {
+			hits = []store.CallerHit{}
+		}
+		return FindCallersResult{CalleeName: name, Hits: hits}, nil
 	}
 
-	hits, err := st.FindCallersWithOptions(store.FindCallersOptions{
-		Name:         name,
-		Dir:          opts.Dir,
-		Limit:        limit,
-		IncludeTests: opts.IncludeTests,
-		Target:       target,
-	})
+	result, err := run()
 	if err != nil {
-		return FindCallersResult{}, fmt.Errorf("find callers: %w", err)
+		return FindCallersResult{}, err
 	}
-	if hits == nil {
-		hits = []store.CallerHit{}
+	if coord != nil {
+		paths := make([]string, 0, len(result.Hits)+1)
+		for _, h := range result.Hits {
+			paths = append(paths, h.FilePath)
+		}
+		if target != nil && target.FilePath != "" {
+			paths = append(paths, target.FilePath)
+		}
+		refreshed, err := coord.EnsureCandidatesFresh(ctx, paths)
+		if err != nil {
+			return FindCallersResult{}, err
+		}
+		if refreshed {
+			result, err = run()
+			if err != nil {
+				return FindCallersResult{}, err
+			}
+		}
 	}
-	if len(hits) == 0 {
+	if len(result.Hits) == 0 {
 		return FindCallersResult{CalleeName: name}, ErrNoCallers
 	}
-	return FindCallersResult{CalleeName: name, Hits: hits}, nil
+	return result, nil
 }
 
 // NoCallersMessage returns the agent-facing hint when ErrNoCallers is returned.
@@ -336,13 +519,42 @@ func MapDirectory(ctx context.Context, st *store.Store, coord *index.SyncCoordin
 		return store.DirectoryMap{}, fmt.Errorf("dir is required")
 	}
 
-	if coord != nil {
-		coord.EnsureFresh(ctx)
+	if err := prepareQuery(ctx, coord); err != nil {
+		return store.DirectoryMap{}, err
 	}
 
-	result, err := st.MapDirectory(opts.Dir, opts.DefLimit, opts.CallLimit)
+	run := func() (store.DirectoryMap, error) {
+		result, err := st.MapDirectory(opts.Dir, opts.DefLimit, opts.CallLimit)
+		if err != nil {
+			return store.DirectoryMap{}, fmt.Errorf("map directory: %w", err)
+		}
+		return result, nil
+	}
+
+	result, err := run()
 	if err != nil {
-		return store.DirectoryMap{}, fmt.Errorf("map directory: %w", err)
+		return store.DirectoryMap{}, err
+	}
+	if coord == nil {
+		return result, nil
+	}
+
+	paths := make([]string, 0, len(result.Definitions)+len(result.OutgoingCalls))
+	for _, d := range result.Definitions {
+		paths = append(paths, d.FilePath)
+	}
+	for _, c := range result.OutgoingCalls {
+		paths = append(paths, c.FilePath)
+	}
+	refreshed, err := coord.EnsureCandidatesFresh(ctx, paths)
+	if err != nil {
+		return store.DirectoryMap{}, err
+	}
+	if refreshed {
+		result, err = run()
+		if err != nil {
+			return store.DirectoryMap{}, err
+		}
 	}
 	return result, nil
 }
@@ -352,8 +564,8 @@ var ErrSyntaxCheckUnavailable = errors.New("syntax check requires tree-sitter bu
 
 // CheckFileResult holds the syntax check outcome for a single file.
 type CheckFileResult struct {
-	FilePath string                `json:"file_path"`
-	OK       bool                  `json:"ok"`
+	FilePath string                  `json:"file_path"`
+	OK       bool                    `json:"ok"`
 	Errors   []treesitter.ParseError `json:"errors"`
 }
 

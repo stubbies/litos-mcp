@@ -178,7 +178,12 @@ func (e *toolEnv) handleReindex(ctx context.Context, _ *mcpsdk.CallToolRequest, 
 	}, nil, nil
 }
 
-func (e *toolEnv) handleRead(_ context.Context, _ *mcpsdk.CallToolRequest, in readInput) (*mcpsdk.CallToolResult, any, error) {
+func (e *toolEnv) handleRead(ctx context.Context, _ *mcpsdk.CallToolRequest, in readInput) (*mcpsdk.CallToolResult, any, error) {
+	if e.coordinator != nil {
+		if err := e.coordinator.PrepareQuery(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
 	text, err := e.reader.ReadLines(in.FilePath, in.StartLine, in.EndLine)
 	if err != nil {
 		return nil, nil, mapReadError(err)
