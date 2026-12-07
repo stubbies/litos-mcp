@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	metaKeyLastSyncAt      = "last_sync_at"
-	metaKeyIndexer         = "indexer"
-	metaKeyLastHydrationMs = "last_hydration_ms"
-	defaultDebounce        = 300 * time.Millisecond
+	metaKeyLastSyncAt       = "last_sync_at"
+	metaKeyIndexer          = "indexer"
+	metaKeyLastHydrationMs  = "last_hydration_ms"
+	metaKeyBoundaryIndexer  = "boundary_indexer"
+	metaKeyCallersIndexer   = "callers_indexer"
+	defaultDebounce         = 300 * time.Millisecond
 )
 
 // SyncStatus summarizes coordinator state for observability.
@@ -114,11 +116,25 @@ func SyncPaths(ctx context.Context, repoRoot string, st *store.Store, ext Extrac
 }
 
 // Hydrate performs a boot stat pass on indexed paths and a single crawl for new/deleted paths.
+// When the store was rebuilt or indexer capabilities changed, Hydrate runs a full reindex.
 func (c *SyncCoordinator) Hydrate(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// Capability upgrades (and empty post-migration DBs with missing meta) get a
+	// full reindex. store.Rebuilt() alone is handled by openRepoAt / fileCount==0.
+	if c.capabilitiesMismatchLocked() {
+		if _, err := c.reconcileFullLocked(ctx); err != nil {
+			return 0, err
+		}
+		elapsed := time.Since(start)
+		if err := c.persistSyncMeta(elapsed.Milliseconds()); err != nil {
+			return 0, err
+		}
+		return elapsed, nil
+	}
 
 	if err := c.hydrateStatPass(ctx); err != nil {
 		return 0, err
@@ -148,6 +164,43 @@ func (c *SyncCoordinator) Hydrate(ctx context.Context) (time.Duration, error) {
 		return 0, err
 	}
 	return elapsed, nil
+}
+
+func (c *SyncCoordinator) capabilitiesMismatchLocked() bool {
+	mismatch, err := CapabilitiesMismatch(c.store)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "litos-mcp: capability check: %v\n", err)
+		return true
+	}
+	return mismatch
+}
+
+// CapabilitiesMismatch reports whether stored boundary/callers indexer meta
+// differs from the capabilities of this binary.
+func CapabilitiesMismatch(st *store.Store) (bool, error) {
+	boundary, ok, err := st.GetMeta(metaKeyBoundaryIndexer)
+	if err != nil {
+		return false, err
+	}
+	if !ok || boundary != BoundaryIndexer() {
+		return true, nil
+	}
+	callers, ok, err := st.GetMeta(metaKeyCallersIndexer)
+	if err != nil {
+		return false, err
+	}
+	if !ok || callers != CallersIndexer() {
+		return true, nil
+	}
+	return false, nil
+}
+
+// PersistCapabilityMeta writes boundary_indexer and callers_indexer into meta.
+func PersistCapabilityMeta(st *store.Store) error {
+	if err := st.SetMeta(metaKeyBoundaryIndexer, BoundaryIndexer()); err != nil {
+		return err
+	}
+	return st.SetMeta(metaKeyCallersIndexer, CallersIndexer())
 }
 
 func (c *SyncCoordinator) hydrateStatPass(ctx context.Context) error {
@@ -627,6 +680,9 @@ func (c *SyncCoordinator) persistSyncMeta(hydrationMs int64) error {
 		return err
 	}
 	if err := c.store.SetMeta(metaKeyIndexer, c.ext.Name()); err != nil {
+		return err
+	}
+	if err := PersistCapabilityMeta(c.store); err != nil {
 		return err
 	}
 	if hydrationMs >= 0 {

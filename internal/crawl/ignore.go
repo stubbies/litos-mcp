@@ -90,27 +90,48 @@ func NewIgnoreRules(repoRoot string) (*IgnoreRules, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ignore rules: abs root: %w", err)
 	}
+	return NewIgnoreRulesWithExclude(root, filepath.Join(root, ".git", "info", "exclude"))
+}
 
-	rules := &IgnoreRules{root: root}
-
-	if err := rules.loadExclude(); err != nil {
-		return nil, err
+// NewIgnoreRulesWithExclude loads patterns from excludePath (missing file is OK).
+// Root and nested .gitignore files are applied via EnterDir during crawl.
+func NewIgnoreRulesWithExclude(repoRoot, excludePath string) (*IgnoreRules, error) {
+	root, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("ignore rules: abs root: %w", err)
 	}
 
+	rules := &IgnoreRules{root: root}
+	if err := rules.loadExcludePath(excludePath); err != nil {
+		return nil, err
+	}
 	return rules, nil
 }
 
-func (r *IgnoreRules) loadExclude() error {
-	excludePath := filepath.Join(r.root, ".git", "info", "exclude")
+func (r *IgnoreRules) loadExcludePath(excludePath string) error {
 	content, err := os.ReadFile(excludePath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			return nil
+		}
+		// Worktrees/submodules use a .git file; the naive .git/info/exclude path
+		// is not a directory. Callers that know the common dir should pass it
+		// via NewIgnoreRulesWithExclude instead.
+		if isPathNotDir(err) {
 			return nil
 		}
 		return fmt.Errorf("read %s: %w", excludePath, err)
 	}
 	r.appendPatterns(parseGitignore(content))
 	return nil
+}
+
+func isPathNotDir(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not a directory") || strings.Contains(msg, "is a file")
 }
 
 func (r *IgnoreRules) appendGitignoreFile(path string) error {

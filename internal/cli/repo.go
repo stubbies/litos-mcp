@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 
@@ -44,6 +45,8 @@ func openRepoAt(repoRoot string) (*repoEnv, error) {
 		return nil, fmt.Errorf("index cache missing; run: litos-mcp init")
 	}
 
+	repo.EnsureGitExclude(repoRoot)
+
 	st, err := store.Open(repoRoot)
 	if err != nil {
 		return nil, err
@@ -58,10 +61,29 @@ func openRepoAt(repoRoot string) (*repoEnv, error) {
 	ext := index.NewExtractor()
 	coord := index.NewSyncCoordinator(repoRoot, st, ext)
 
+	if err := ensureIndexCapabilities(context.Background(), repoRoot, st, ext); err != nil {
+		st.Close()
+		return nil, err
+	}
+
 	return &repoEnv{
 		root:        repoRoot,
 		store:       st,
 		reader:      reader,
 		coordinator: coord,
 	}, nil
+}
+
+func ensureIndexCapabilities(ctx context.Context, repoRoot string, st *store.Store, ext index.Extractor) error {
+	mismatch, err := index.CapabilitiesMismatch(st)
+	if err != nil {
+		return err
+	}
+	if !st.Rebuilt() && !mismatch {
+		return nil
+	}
+	if _, err := index.Reindex(ctx, repoRoot, st, ext); err != nil {
+		return fmt.Errorf("capability reindex: %w", err)
+	}
+	return nil
 }

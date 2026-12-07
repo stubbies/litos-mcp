@@ -18,69 +18,15 @@ var ErrFTS5Unavailable = fmt.Errorf("FTS5 is not available in this SQLite build;
 
 // Store wraps the SQLite index database.
 type Store struct {
-	db   *sql.DB
-	path string
-	mu   sync.Mutex
+	db      *sql.DB
+	path    string
+	mu      sync.Mutex
+	rebuilt bool
 }
 
-// Open opens or creates the cache database at repoRoot/.lcn_cache.db.
-// WAL mode is enabled, FTS5 availability is verified, and schema is migrated.
-func Open(repoRoot string) (*Store, error) {
-	dbPath := filepath.Join(repoRoot, CacheDBName)
-
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite database: %w", err)
-	}
-
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("enable WAL mode: %w", err)
-	}
-
-	if err := probeFTS5(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	st := &Store{db: db, path: dbPath}
-	if err := st.initSchema(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	return st, nil
-}
-
-// OpenMemory opens an in-memory database with the same schema (for tests).
-func OpenMemory() (*Store, error) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		return nil, fmt.Errorf("open in-memory sqlite: %w", err)
-	}
-
-	if err := probeFTS5(db); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	st := &Store{db: db, path: ":memory:"}
-	if err := st.initSchema(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	return st, nil
-}
-
-func (s *Store) initSchema() error {
-	if _, err := s.db.Exec(schemaDDL); err != nil {
-		return fmt.Errorf("create schema: %w", err)
-	}
-	if _, err := s.db.Exec(triggerDDL); err != nil {
-		return fmt.Errorf("create fts triggers: %w", err)
-	}
-	return nil
+// Rebuilt reports whether Open removed a stale/corrupt cache and created a fresh schema.
+func (s *Store) Rebuilt() bool {
+	return s.rebuilt
 }
 
 // Path returns the absolute path to the database file.

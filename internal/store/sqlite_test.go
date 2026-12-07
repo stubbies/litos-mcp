@@ -43,6 +43,104 @@ func TestOpen_CreatesCacheDBWithFTS5(t *testing.T) {
 	if err := store.ProbeFTS5(st.DB()); err != nil {
 		t.Fatalf("FTS5 probe on opened store failed: %v", err)
 	}
+
+	var version int
+	if err := st.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatalf("user_version: %v", err)
+	}
+	if version != store.SchemaVersion {
+		t.Fatalf("user_version = %d, want %d", version, store.SchemaVersion)
+	}
+	if st.Rebuilt() {
+		t.Fatal("Rebuilt() = true for brand-new database, want false")
+	}
+}
+
+func TestOpen_RebuildsLegacyUserVersion(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, store.CacheDBName)
+
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy v0 schema: symbols table missing end_byte (and no call_sites / FTS).
+	if _, err := legacy.Exec(`
+		CREATE TABLE files (path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL);
+		CREATE TABLE symbols (
+			id INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			file_path TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			scope TEXT NOT NULL DEFAULT '',
+			start_line INTEGER NOT NULL,
+			end_line INTEGER NOT NULL
+		);
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		PRAGMA user_version = 0;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO files (path, mtime_ns, size) VALUES ('old.go', 1, 10)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Touch WAL sidecar so RemoveCache must clear it.
+	walPath := dbPath + "-wal"
+	if err := os.WriteFile(walPath, []byte("wal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Rebuilt() {
+		t.Fatal("Rebuilt() = false, want true after legacy migration")
+	}
+	var version int
+	if err := st.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatalf("user_version: %v", err)
+	}
+	if version != store.SchemaVersion {
+		t.Fatalf("user_version = %d, want %d", version, store.SchemaVersion)
+	}
+
+	// Legacy files row must be gone after rebuild.
+	n, err := st.FileCount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("FileCount = %d after rebuild, want 0", n)
+	}
+
+	newInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !newInfo.ModTime().After(oldInfo.ModTime()) && newInfo.Size() == oldInfo.Size() {
+		// Best-effort: inode/size change is enough signal the file was replaced.
+		t.Logf("cache file may have been rewritten in place; size old=%d new=%d", oldInfo.Size(), newInfo.Size())
+	}
+
+	// end_byte column must exist on the rebuilt schema.
+	var endByte sql.NullInt64
+	if err := st.DB().QueryRow(`SELECT end_byte FROM symbols LIMIT 1`).Scan(&endByte); err != nil && err != sql.ErrNoRows {
+		t.Fatalf("rebuilt symbols.end_byte missing: %v", err)
+	}
 }
 
 func TestFTS5_InsertAndSearch(t *testing.T) {

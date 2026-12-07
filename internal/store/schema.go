@@ -1,5 +1,9 @@
 package store
 
+// SchemaVersion is the PRAGMA user_version written by initSchema.
+// Bump monotonically when the on-disk schema or index semantics change.
+const SchemaVersion = 2
+
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS files (
   path TEXT PRIMARY KEY,

@@ -21,9 +21,10 @@ func runServe(args []string) error {
 		return err
 	}
 
+	ctx := context.Background()
 	if !store.Exists(repoRoot) {
 		fmt.Fprintf(os.Stderr, "litos-mcp serve: cache missing, running init for %s\n", repoRoot)
-		if err := runInit(nil); err != nil {
+		if err := initQuiet(ctx, repoRoot, os.Stderr); err != nil {
 			return fmt.Errorf("auto-init: %w", err)
 		}
 	}
@@ -34,7 +35,6 @@ func runServe(args []string) error {
 	}
 	defer env.close()
 
-	ctx := context.Background()
 	elapsed, err := env.coordinator.Hydrate(ctx)
 	if err != nil {
 		return fmt.Errorf("hydrate index: %w", err)
