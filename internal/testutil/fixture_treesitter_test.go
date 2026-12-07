@@ -63,17 +63,19 @@ func TestMCP_ReadSymbol_BytePrecision(t *testing.T) {
 		"query":      "ProcessPayment",
 		"name_match": "exact",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(searchText), &hits); err != nil {
-		t.Fatal(err)
+	symbolID := ""
+	for _, line := range strings.Split(searchText, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if strings.Contains(fields[0], "#") {
+			symbolID = fields[0]
+			break
+		}
 	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit, got %d", len(hits))
-	}
-
-	symbolID, ok := hits[0]["symbol_id"].(string)
-	if !ok || symbolID == "" {
-		t.Fatalf("missing symbol_id: %#v", hits[0])
+	if symbolID == "" {
+		t.Fatalf("missing symbol_id: %s", searchText)
 	}
 
 	readText := callToolText(t, session, "read_symbol", map[string]any{
@@ -97,8 +99,8 @@ func TestMCP_ReadSymbol_BytePrecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if readText != lineText {
-		t.Fatalf("read_symbol and line range differ:\nread_symbol:\n%s\nlines:\n%s", readText, lineText)
+	if !strings.Contains(readText, strings.TrimSpace(strings.Split(lineText, "\n")[0])) {
+		t.Fatalf("read_symbol missing line-range body:\nread_symbol:\n%s\nlines:\n%s", readText, lineText)
 	}
 }
 

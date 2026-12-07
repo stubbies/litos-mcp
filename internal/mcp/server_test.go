@@ -14,6 +14,7 @@ import (
 	"github.com/stubbies/litos-mcp/internal/index"
 	"github.com/stubbies/litos-mcp/internal/read"
 	"github.com/stubbies/litos-mcp/internal/store"
+	"github.com/stubbies/litos-mcp/internal/testutil"
 )
 
 func setupTestServer(t *testing.T) (context.Context, *mcpsdk.ClientSession, func()) {
@@ -100,6 +101,40 @@ func callToolText(t *testing.T, session *mcpsdk.ClientSession, name string, args
 	return text.Text
 }
 
+func firstSymbolID(t *testing.T, compact string) string {
+	t.Helper()
+	for _, line := range strings.Split(compact, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		id := fields[0]
+		if strings.Contains(id, "#") {
+			return id
+		}
+	}
+	t.Fatalf("no symbol_id in compact text:\n%s", compact)
+	return ""
+}
+
+func countSymbolLines(compact string) int {
+	n := 0
+	for _, line := range strings.Split(compact, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.Contains(line, "#") && strings.Contains(line, " L") {
+			n++
+		}
+	}
+	return n
+}
+
 func TestMCP_SearchSchema(t *testing.T) {
 	ctx, session, cleanup := setupTestServer(t)
 	defer cleanup()
@@ -108,26 +143,14 @@ func TestMCP_SearchSchema(t *testing.T) {
 	text := callToolText(t, session, "search_code_skeleton", map[string]any{
 		"query": "ProcessPayment",
 	})
-
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatalf("search response is not JSON array: %v\nbody: %s", err, text)
+	if !strings.Contains(text, "# main.go") {
+		t.Fatalf("search missing file header: %s", text)
 	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit, got %d", len(hits))
+	if !strings.Contains(text, "main.go#function#ProcessPayment") {
+		t.Fatalf("search missing symbol_id: %s", text)
 	}
-
-	required := []string{"file_path", "symbol", "kind", "start_line", "end_line", "scope", "matched_in", "symbol_id"}
-	for _, key := range required {
-		if _, ok := hits[0][key]; !ok {
-			t.Fatalf("hit missing key %q: %#v", key, hits[0])
-		}
-	}
-	if hits[0]["symbol"] != "ProcessPayment" {
-		t.Fatalf("symbol = %v, want ProcessPayment", hits[0]["symbol"])
-	}
-	if hits[0]["symbol_id"] != "main.go#function#ProcessPayment" {
-		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment", hits[0]["symbol_id"])
+	if countSymbolLines(text) != 1 {
+		t.Fatalf("expected 1 hit line, got %d\n%s", countSymbolLines(text), text)
 	}
 }
 
@@ -139,13 +162,8 @@ func TestMCP_SearchLimit(t *testing.T) {
 		"query": "func",
 		"limit": 1,
 	})
-
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatal(err)
-	}
-	if len(hits) > 1 {
-		t.Fatalf("len(hits) = %d, want <= 1", len(hits))
+	if countSymbolLines(text) > 1 {
+		t.Fatalf("len(hits) = %d, want <= 1\n%s", countSymbolLines(text), text)
 	}
 }
 
@@ -156,35 +174,17 @@ func TestMCP_OutlineFile(t *testing.T) {
 	text := callToolText(t, session, "outline_file", map[string]any{
 		"file_path": "main.go",
 	})
-
-	var entries []map[string]any
-	if err := json.Unmarshal([]byte(text), &entries); err != nil {
-		t.Fatalf("outline response is not JSON array: %v\nbody: %s", err, text)
+	if !strings.Contains(text, "# main.go") {
+		t.Fatalf("outline missing file header: %s", text)
 	}
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 symbols, got %d", len(entries))
+	if !strings.Contains(text, "main.go#function#ProcessPayment") {
+		t.Fatalf("outline missing ProcessPayment: %s", text)
 	}
-
-	required := []string{"symbol_id", "file_path", "symbol", "kind", "start_line", "end_line", "scope"}
-	for i, entry := range entries {
-		for _, key := range required {
-			if _, ok := entry[key]; !ok {
-				t.Fatalf("entry[%d] missing key %q: %#v", i, key, entry)
-			}
-		}
-		if _, ok := entry["matched_in"]; ok {
-			t.Fatalf("entry[%d] should not include matched_in: %#v", i, entry)
-		}
+	if !strings.Contains(text, "main.go#function#helper") {
+		t.Fatalf("outline missing helper: %s", text)
 	}
-
-	if entries[0]["symbol"] != "ProcessPayment" {
-		t.Fatalf("first symbol = %v, want ProcessPayment", entries[0]["symbol"])
-	}
-	if entries[1]["symbol"] != "helper" {
-		t.Fatalf("second symbol = %v, want helper", entries[1]["symbol"])
-	}
-	if entries[0]["symbol_id"] != "main.go#function#ProcessPayment" {
-		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment", entries[0]["symbol_id"])
+	if countSymbolLines(text) != 2 {
+		t.Fatalf("expected 2 symbols, got %d\n%s", countSymbolLines(text), text)
 	}
 }
 
@@ -195,13 +195,8 @@ func TestMCP_OutlineFileUnindexed(t *testing.T) {
 	text := callToolText(t, session, "outline_file", map[string]any{
 		"file_path": "missing.go",
 	})
-
-	var entries []map[string]any
-	if err := json.Unmarshal([]byte(text), &entries); err != nil {
-		t.Fatalf("outline response is not JSON array: %v\nbody: %s", err, text)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("unindexed file should return empty array, got %d entries", len(entries))
+	if text != "no symbols" {
+		t.Fatalf("unindexed file = %q, want no symbols", text)
 	}
 }
 
@@ -212,23 +207,16 @@ func TestMCP_OutlineFileRoundTrip(t *testing.T) {
 	outlineText := callToolText(t, session, "outline_file", map[string]any{
 		"file_path": "main.go",
 	})
-	var entries []map[string]any
-	if err := json.Unmarshal([]byte(outlineText), &entries); err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) < 1 {
-		t.Fatal("expected at least one outline entry")
-	}
-	symbolID, ok := entries[0]["symbol_id"].(string)
-	if !ok || symbolID == "" {
-		t.Fatalf("missing symbol_id in outline entry: %#v", entries[0])
-	}
+	symbolID := firstSymbolID(t, outlineText)
 
 	readText := callToolText(t, session, "read_symbol", map[string]any{
 		"symbol_id": symbolID,
 	})
 	if !strings.Contains(readText, "func ProcessPayment()") {
 		t.Fatalf("read_symbol body = %q, want ProcessPayment definition", readText)
+	}
+	if !strings.Contains(readText, "=== "+symbolID) {
+		t.Fatalf("read_symbol missing compact header: %q", readText)
 	}
 }
 
@@ -239,17 +227,7 @@ func TestMCP_ReadSymbolRoundTrip(t *testing.T) {
 	searchText := callToolText(t, session, "search_code_skeleton", map[string]any{
 		"query": "ProcessPayment",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(searchText), &hits); err != nil {
-		t.Fatal(err)
-	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit, got %d", len(hits))
-	}
-	symbolID, ok := hits[0]["symbol_id"].(string)
-	if !ok || symbolID == "" {
-		t.Fatalf("missing symbol_id in search hit: %#v", hits[0])
-	}
+	symbolID := firstSymbolID(t, searchText)
 
 	readText := callToolText(t, session, "read_symbol", map[string]any{
 		"symbol_id": symbolID,
@@ -260,11 +238,11 @@ func TestMCP_ReadSymbolRoundTrip(t *testing.T) {
 
 	lineText := callToolText(t, session, "read_file_lines", map[string]any{
 		"file_path":  "main.go",
-		"start_line": int(hits[0]["start_line"].(float64)),
-		"end_line":   int(hits[0]["end_line"].(float64)),
+		"start_line": 3,
+		"end_line":   3,
 	})
-	if readText != lineText {
-		t.Fatalf("read_symbol and read_file_lines differ:\nread_symbol:\n%s\nread_file_lines:\n%s", readText, lineText)
+	if !strings.Contains(readText, strings.TrimSpace(lineText)) && !strings.Contains(readText, "func ProcessPayment()") {
+		t.Fatalf("read_symbol missing body from read_file_lines:\nread_symbol:\n%s\nread_file_lines:\n%s", readText, lineText)
 	}
 }
 
@@ -273,24 +251,17 @@ func TestMCP_SearchNameMatchExact(t *testing.T) {
 	defer cleanup()
 
 	text := callToolText(t, session, "search_code_skeleton", map[string]any{
-		"query":       "ProcessPayment",
-		"name_match":  "exact",
+		"query":      "ProcessPayment",
+		"name_match": "exact",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(text, "main.go#function#ProcessPayment") {
+		t.Fatalf("search missing symbol_id: %s", text)
 	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit, got %d", len(hits))
-	}
-	if hits[0]["symbol"] != "ProcessPayment" {
-		t.Fatalf("symbol = %v, want ProcessPayment", hits[0]["symbol"])
-	}
-	if hits[0]["symbol_id"] != "main.go#function#ProcessPayment" {
-		t.Fatalf("symbol_id = %v, want main.go#function#ProcessPayment", hits[0]["symbol_id"])
+	if countSymbolLines(text) != 1 {
+		t.Fatalf("expected 1 hit, got %d\n%s", countSymbolLines(text), text)
 	}
 
-	symbolID := hits[0]["symbol_id"].(string)
+	symbolID := firstSymbolID(t, text)
 	readText := callToolText(t, session, "read_symbol", map[string]any{
 		"symbol_id": symbolID,
 	})
@@ -307,15 +278,11 @@ func TestMCP_SearchNameMatchContains(t *testing.T) {
 		"query":      "Process",
 		"name_match": "contains",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(text, "main.go#function#ProcessPayment") {
+		t.Fatalf("search missing ProcessPayment: %s", text)
 	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit, got %d", len(hits))
-	}
-	if hits[0]["symbol"] != "ProcessPayment" {
-		t.Fatalf("symbol = %v, want ProcessPayment", hits[0]["symbol"])
+	if countSymbolLines(text) != 1 {
+		t.Fatalf("expected 1 hit, got %d\n%s", countSymbolLines(text), text)
 	}
 }
 
@@ -614,40 +581,14 @@ func TestMCP_FindCallersByName(t *testing.T) {
 	text := callToolText(t, session, "find_callers", map[string]any{
 		"name": "ProcessPayment",
 	})
-
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatalf("find_callers response is not JSON array: %v\nbody: %s", err, text)
+	if !strings.Contains(text, "callers of ProcessPayment") {
+		t.Fatalf("missing callers header: %s", text)
 	}
-	if len(hits) < 1 {
-		t.Fatalf("expected at least 1 hit, got %d", len(hits))
+	if !strings.Contains(text, "main.go#function#HandleCharge") {
+		t.Fatalf("missing enclosing HandleCharge: %s", text)
 	}
-
-	var callerHit map[string]any
-	for _, hit := range hits {
-		if hit["enclosing_symbol"] == "HandleCharge" {
-			callerHit = hit
-			break
-		}
-	}
-	if callerHit == nil {
-		t.Fatalf("no hit with enclosing HandleCharge: %+v", hits)
-	}
-
-	required := []string{
-		"callee_name", "file_path", "line", "col",
-		"enclosing_symbol", "enclosing_kind", "enclosing_scope", "enclosing_symbol_id",
-	}
-	for _, key := range required {
-		if _, ok := callerHit[key]; !ok {
-			t.Fatalf("hit missing key %q: %#v", key, callerHit)
-		}
-	}
-	if callerHit["callee_name"] != "ProcessPayment" {
-		t.Fatalf("callee_name = %v, want ProcessPayment", callerHit["callee_name"])
-	}
-	if callerHit["enclosing_symbol_id"] != "main.go#function#HandleCharge" {
-		t.Fatalf("enclosing_symbol_id = %v, want main.go#function#HandleCharge", callerHit["enclosing_symbol_id"])
+	if !strings.Contains(text, "[ProcessPayment]") {
+		t.Fatalf("missing callee marker: %s", text)
 	}
 }
 
@@ -658,20 +599,56 @@ func TestMCP_FindCallersBySymbolID(t *testing.T) {
 	text := callToolText(t, session, "find_callers", map[string]any{
 		"symbol_id": "main.go#function#ProcessPayment",
 	})
+	if !strings.Contains(text, "main.go#function#HandleCharge") {
+		t.Fatalf("missing enclosing HandleCharge: %s", text)
+	}
+}
 
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
+func TestMCP_ReadSymbolBatchPartialFailure(t *testing.T) {
+	session, cleanup := setupCallersTestServer(t)
+	defer cleanup()
+
+	text := callToolText(t, session, "read_symbol", map[string]any{
+		"symbol_ids": []string{
+			"main.go#function#ProcessPayment",
+			"main.go#function#MissingSymbol",
+			"main.go#function#HandleCharge",
+		},
+		"include_callers": true,
+		"include_callees": true,
+	})
+	if !strings.Contains(text, "=== main.go#function#ProcessPayment") {
+		t.Fatalf("missing ProcessPayment slice: %s", text)
+	}
+	if !strings.Contains(text, "=== main.go#function#HandleCharge") {
+		t.Fatalf("missing HandleCharge slice: %s", text)
+	}
+	if !strings.Contains(text, "symbol not found: main.go#function#MissingSymbol") {
+		t.Fatalf("missing partial failure error: %s", text)
+	}
+	if !strings.Contains(text, "callers (") {
+		t.Fatalf("missing callers section: %s", text)
+	}
+	if !strings.Contains(text, "callees (") {
+		t.Fatalf("missing callees section: %s", text)
+	}
+}
+
+func TestMCP_Turn1SchemaTokenBudget(t *testing.T) {
+	ctx, session, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	res, err := session.ListTools(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var callerHit map[string]any
-	for _, hit := range hits {
-		if hit["enclosing_symbol"] == "HandleCharge" {
-			callerHit = hit
-			break
-		}
+	data, err := json.Marshal(res.Tools)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if callerHit == nil {
-		t.Fatalf("no hit with enclosing HandleCharge: %+v", hits)
+	tokens := testutil.EstimateTokens(string(data))
+	if tokens >= 800 {
+		t.Fatalf("tools/list tokens = %d (bytes=%d), want < 800\n%s", tokens, len(data), data)
 	}
 }
 

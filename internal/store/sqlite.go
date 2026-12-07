@@ -374,6 +374,57 @@ func (s *Store) FindCallers(name string, dir string, limit int) ([]CallerHit, er
 	return hits, nil
 }
 
+// ListOutgoingCallsInRange returns call sites in filePath whose line is within [startLine, endLine].
+func (s *Store) ListOutgoingCallsInRange(filePath string, startLine, endLine int) ([]OutgoingCallEntry, error) {
+	if filePath == "" || startLine <= 0 || endLine < startLine {
+		return nil, nil
+	}
+
+	rows, err := s.db.Query(`
+		SELECT callee_name, file_path, line,
+			MIN(col), MIN(enclosing_name), MIN(enclosing_kind), MIN(enclosing_scope)
+		FROM call_sites
+		WHERE file_path = ? AND line BETWEEN ? AND ?
+		GROUP BY callee_name, file_path, line
+		ORDER BY line, callee_name
+	`, filePath, startLine, endLine)
+	if err != nil {
+		return nil, fmt.Errorf("list outgoing calls in range: %w", err)
+	}
+	defer rows.Close()
+
+	var calls []OutgoingCallEntry
+	for rows.Next() {
+		var (
+			calleeName, path, enclosingName, enclosingKind, enclosingScope string
+			line, col                                                      int
+		)
+		if err := rows.Scan(&calleeName, &path, &line, &col, &enclosingName, &enclosingKind, &enclosingScope); err != nil {
+			return nil, fmt.Errorf("scan outgoing call in range: %w", err)
+		}
+		entry := OutgoingCallEntry{
+			CalleeName: calleeName,
+			FilePath:   path,
+			Line:       line,
+		}
+		if enclosingName != "" {
+			id, err := s.resolveEnclosingSymbolID(path, enclosingName, enclosingKind, enclosingScope, line)
+			if err != nil {
+				return nil, err
+			}
+			entry.EnclosingSymbolID = id
+		}
+		calls = append(calls, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate outgoing calls in range: %w", err)
+	}
+	if calls == nil {
+		calls = []OutgoingCallEntry{}
+	}
+	return calls, nil
+}
+
 // MapDirectory returns symbol definitions and outgoing calls under a repo-relative directory prefix.
 func (s *Store) MapDirectory(dir string, defLimit, callLimit int) (DirectoryMap, error) {
 	dir = strings.Trim(strings.TrimSpace(dir), "/")

@@ -70,6 +70,30 @@ func Outline(ctx context.Context, st *store.Store, coord *index.SyncCoordinator,
 	return entries, nil
 }
 
+// MaxReadSymbols is the maximum number of symbols accepted by ReadSymbols.
+const MaxReadSymbols = 10
+
+// ReadSymbolsOpts configures a batch symbol read with optional 1-hop context.
+type ReadSymbolsOpts struct {
+	SymbolIDs      []string
+	IncludeCallers bool
+	IncludeCallees bool
+	CallerLimit    int
+}
+
+// SymbolSlice is one resolved symbol body plus optional caller/callee context.
+type SymbolSlice struct {
+	SymbolID  string                    `json:"symbol_id"`
+	FilePath  string                    `json:"file_path,omitempty"`
+	StartLine int                       `json:"start_line,omitempty"`
+	EndLine   int                       `json:"end_line,omitempty"`
+	Signature string                    `json:"signature,omitempty"`
+	Source    string                    `json:"source,omitempty"`
+	Callers   []store.CallerHit         `json:"callers,omitempty"`
+	Callees   []store.OutgoingCallEntry `json:"callees,omitempty"`
+	Error     string                    `json:"error,omitempty"`
+}
+
 // ReadSymbol returns the source text for an indexed symbol.
 func ReadSymbol(_ context.Context, st *store.Store, reader *read.Reader, symbolID string) (string, error) {
 	if symbolID == "" {
@@ -86,6 +110,121 @@ func ReadSymbol(_ context.Context, st *store.Store, reader *read.Reader, symbolI
 		return "", err
 	}
 	return text, nil
+}
+
+// ReadSymbols resolves and reads up to MaxReadSymbols symbol IDs, optionally attaching
+// 1-hop callers and callees. Invalid IDs are reported per-slice without failing the batch
+// when at least one ID succeeds. Total source bytes are capped at read.MaxResponseBytes.
+func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, reader *read.Reader, opts ReadSymbolsOpts) ([]SymbolSlice, error) {
+	ids := make([]string, 0, len(opts.SymbolIDs))
+	seen := make(map[string]struct{}, len(opts.SymbolIDs))
+	for _, id := range opts.SymbolIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("symbol_id or symbol_ids is required")
+	}
+	if len(ids) > MaxReadSymbols {
+		return nil, fmt.Errorf("symbol_ids exceeds maximum of %d", MaxReadSymbols)
+	}
+
+	if coord != nil {
+		coord.EnsureFresh(ctx)
+	}
+
+	callerLimit := opts.CallerLimit
+	if callerLimit <= 0 {
+		callerLimit = 10
+	}
+
+	out := make([]SymbolSlice, 0, len(ids))
+	totalBytes := 0
+	successes := 0
+
+	for _, id := range ids {
+		slice := SymbolSlice{SymbolID: id}
+
+		sym, err := st.GetSymbolByID(id)
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidSymbolID) {
+				slice.Error = fmt.Sprintf("invalid symbol id: %v", err)
+			} else if errors.Is(err, store.ErrSymbolNotFound) {
+				slice.Error = fmt.Sprintf("symbol not found: %s (symbol may be stale after edits; re-search to get a fresh symbol_id)", id)
+			} else {
+				slice.Error = err.Error()
+			}
+			out = append(out, slice)
+			continue
+		}
+
+		canonical := store.FormatSymbolID(sym)
+		slice.SymbolID = canonical
+		slice.FilePath = sym.FilePath
+		slice.StartLine = sym.StartLine
+		slice.EndLine = sym.EndLine
+		slice.Signature = sym.Signature
+
+		text, err := reader.ReadSymbol(sym)
+		if err != nil {
+			slice.Error = err.Error()
+			out = append(out, slice)
+			continue
+		}
+		if totalBytes+len(text) > read.MaxResponseBytes {
+			return nil, read.ErrResponseTooLarge
+		}
+		totalBytes += len(text)
+		slice.Source = text
+
+		if opts.IncludeCallers {
+			hits, err := st.FindCallers(sym.Name, "", callerLimit)
+			if err != nil {
+				slice.Error = fmt.Sprintf("find callers: %v", err)
+				out = append(out, slice)
+				continue
+			}
+			if hits == nil {
+				hits = []store.CallerHit{}
+			}
+			slice.Callers = hits
+		}
+
+		if opts.IncludeCallees {
+			calls, err := st.ListOutgoingCallsInRange(sym.FilePath, sym.StartLine, sym.EndLine)
+			if err != nil {
+				slice.Error = fmt.Sprintf("list callees: %v", err)
+				out = append(out, slice)
+				continue
+			}
+			if calls == nil {
+				calls = []store.OutgoingCallEntry{}
+			}
+			slice.Callees = calls
+		}
+
+		successes++
+		out = append(out, slice)
+	}
+
+	if successes == 0 {
+		// Preserve typed errors for single-ID callers.
+		if len(ids) == 1 {
+			if _, err := store.ParseSymbolID(ids[0]); err != nil {
+				return out, err
+			}
+			return out, store.ErrSymbolNotFound
+		}
+		return out, fmt.Errorf("no symbols could be read")
+	}
+	return out, nil
 }
 
 // FindCallersOpts configures a callee caller lookup.

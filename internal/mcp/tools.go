@@ -9,54 +9,44 @@ import (
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stubbies/litos-mcp/internal/index"
-	"github.com/stubbies/litos-mcp/internal/index/treesitter"
 	"github.com/stubbies/litos-mcp/internal/query"
 	"github.com/stubbies/litos-mcp/internal/read"
 	"github.com/stubbies/litos-mcp/internal/store"
 )
 
 const (
-	searchToolDescription = "Searches the lightweight, language-agnostic code skeleton repository index using functional keywords. " +
-		"Returns target file paths, matched symbols, and source line numbers without exposing functional block code logic. " +
-		"Prefer this tool over grep or bulk file reads for code discovery."
-	readToolDescription = "Reads an exact targeted line number slice from a designated workspace repository file path. " +
-		"Fallback when you lack a symbol_id; prefer read_symbol after search_code_skeleton or outline_file."
-	readSymbolToolDescription = "Reads the source slice for a symbol by its stable symbol_id from search_code_skeleton or outline_file. " +
-		"Prefer this over read_file_lines when you have a symbol_id; re-search if the symbol moved after edits."
-	outlineToolDescription = "Returns the indexed symbol skeleton for one file: symbol_ids, kinds, scopes, and line ranges. " +
-		"Use when you know the file path and need its structure before fetching symbols with read_symbol."
-	reindexToolDescription = "Runs a full crawl and re-extract of the repository index. " +
-		"Use after large changes (e.g. git pull) or when search hits seem stale; normal edits are synced automatically."
-	findCallersToolDescription = "Finds indexed call sites for a callee by exact name (case-sensitive, no type resolution). " +
-		"Pass name or symbol_id from search_code_skeleton. Use dir to limit to a repo-relative directory prefix. " +
-		"If no hits, the indexed callee name may differ — try search_code_skeleton first."
-	mapDirectoryToolDescription = "Returns a directory architecture sketch: indexed symbol definitions and outgoing calls " +
-		"under a repo-relative directory prefix, without reading file bodies. " +
-		"Use when exploring a subsystem before drilling into individual symbols with outline_file or read_symbol."
-	checkFileToolDescription = "Checks a file for syntax errors using tree-sitter (Go, TS/JS, Python). " +
-		"Call after editing a file; if ok is false, fix reported errors before proceeding. " +
-		"Requires a tree-sitter build."
+	searchToolDescription       = "Search symbols by keywords or name_match; compact symbol_id + signature hits."
+	readToolDescription         = "Read file_path line range; prefer read_symbol with symbol_id."
+	readSymbolToolDescription   = "Read symbol_id or symbol_ids (max 10); optional include_callers/include_callees."
+	outlineToolDescription      = "List symbol_ids for one file_path."
+	reindexToolDescription      = "Full reindex after large changes."
+	findCallersToolDescription  = "Find callers by exact name or symbol_id; optional dir."
+	mapDirectoryToolDescription = "Definitions and outgoing calls under dir prefix."
+	checkFileToolDescription    = "Syntax-check Go/TS/JS/Python file_path (tree-sitter)."
 )
 
 type searchInput struct {
-	Query     string `json:"query" jsonschema:"Functional keyword search context (e.g. 'jwt verification', 'user schema', 'database connection'), or symbol name when name_match is set."`
-	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum structural records to output."`
-	MatchMode string `json:"match_mode,omitempty" jsonschema:"Multi-token FTS match mode: 'and' (default) requires all tokens; 'or' matches any token. Ignored when name_match is set."`
-	NameMatch string `json:"name_match,omitempty" jsonschema:"Symbol name lookup mode: omit for FTS keyword search; 'exact' for case-sensitive name equality; 'contains' for case-sensitive substring match."`
+	Query     string `json:"query" jsonschema:"Keywords, or symbol name with name_match."`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Max hits (default 10)."`
+	MatchMode string `json:"match_mode,omitempty" jsonschema:"FTS and|or (default and)."`
+	NameMatch string `json:"name_match,omitempty" jsonschema:"exact|contains; omit for FTS."`
 }
 
 type readInput struct {
-	FilePath  string `json:"file_path" jsonschema:"Relative file tracking path from repo root."`
-	StartLine int    `json:"start_line" jsonschema:"Starting line target (1-indexed)."`
-	EndLine   int    `json:"end_line" jsonschema:"Ending line target inclusive."`
+	FilePath  string `json:"file_path" jsonschema:"Repo-relative path."`
+	StartLine int    `json:"start_line" jsonschema:"Start line (1-indexed)."`
+	EndLine   int    `json:"end_line" jsonschema:"End line (inclusive)."`
 }
 
 type readSymbolInput struct {
-	SymbolID string `json:"symbol_id" jsonschema:"Stable symbol identifier from search_code_skeleton or outline_file (format: file_path#kind#name#start_line)."`
+	SymbolID       string   `json:"symbol_id,omitempty" jsonschema:"One symbol_id."`
+	SymbolIDs      []string `json:"symbol_ids,omitempty" jsonschema:"Up to 10 symbol_ids."`
+	IncludeCallers bool     `json:"include_callers,omitempty" jsonschema:"Include 1-hop callers."`
+	IncludeCallees bool     `json:"include_callees,omitempty" jsonschema:"Include in-body callees."`
 }
 
 type outlineInput struct {
-	FilePath string `json:"file_path" jsonschema:"Relative file path from repo root."`
+	FilePath string `json:"file_path" jsonschema:"Repo-relative path."`
 }
 
 type reindexResult struct {
@@ -67,20 +57,20 @@ type reindexResult struct {
 }
 
 type findCallersInput struct {
-	Name     string `json:"name,omitempty" jsonschema:"Callee symbol name (exact, case-sensitive). Required unless symbol_id is set."`
-	SymbolID string `json:"symbol_id,omitempty" jsonschema:"Parse callee name from a search_code_skeleton symbol_id when name is omitted."`
-	Dir      string `json:"dir,omitempty" jsonschema:"Optional repo-relative directory prefix filter."`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Maximum caller hits to return (default 20)."`
+	Name     string `json:"name,omitempty" jsonschema:"Exact callee name."`
+	SymbolID string `json:"symbol_id,omitempty" jsonschema:"Or parse name from symbol_id."`
+	Dir      string `json:"dir,omitempty" jsonschema:"Optional dir prefix."`
+	Limit    int    `json:"limit,omitempty" jsonschema:"Max hits (default 20)."`
 }
 
 type mapDirectoryInput struct {
-	Dir       string `json:"dir" jsonschema:"Repo-relative directory prefix (e.g. src/handlers)."`
-	DefLimit  int    `json:"def_limit,omitempty" jsonschema:"Maximum symbol definitions to return (default 50)."`
-	CallLimit int    `json:"call_limit,omitempty" jsonschema:"Maximum outgoing call entries to return (default 50)."`
+	Dir       string `json:"dir" jsonschema:"Repo-relative dir prefix."`
+	DefLimit  int    `json:"def_limit,omitempty" jsonschema:"Max defs (default 50)."`
+	CallLimit int    `json:"call_limit,omitempty" jsonschema:"Max calls (default 50)."`
 }
 
 type checkFileInput struct {
-	FilePath string `json:"file_path" jsonschema:"Repo-relative file path from repo root."`
+	FilePath string `json:"file_path" jsonschema:"Repo-relative path."`
 }
 
 type toolEnv struct {
@@ -125,10 +115,7 @@ func registerTools(server *mcpsdk.Server, env *toolEnv) {
 		Description: mapDirectoryToolDescription,
 	}, env.handleMapDirectory)
 
-	mcpsdk.AddTool(server, &mcpsdk.Tool{
-		Name:        "check_file",
-		Description: checkFileToolDescription,
-	}, env.handleCheckFile)
+	registerCheckFileTool(server, env)
 }
 
 func (e *toolEnv) handleSearch(ctx context.Context, _ *mcpsdk.CallToolRequest, in searchInput) (*mcpsdk.CallToolResult, any, error) {
@@ -148,13 +135,7 @@ func searchResult(hits []store.SearchHit) (*mcpsdk.CallToolResult, any, error) {
 	if hits == nil {
 		hits = []store.SearchHit{}
 	}
-	data, err := json.Marshal(hits)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal search results: %w", err)
-	}
-	return &mcpsdk.CallToolResult{
-		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(data)}},
-	}, nil, nil
+	return textResult(FormatSearchHits(hits)), nil, nil
 }
 
 func (e *toolEnv) handleReindex(ctx context.Context, _ *mcpsdk.CallToolRequest, _ struct{}) (*mcpsdk.CallToolResult, any, error) {
@@ -187,9 +168,7 @@ func (e *toolEnv) handleRead(_ context.Context, _ *mcpsdk.CallToolRequest, in re
 	if err != nil {
 		return nil, nil, mapReadError(err)
 	}
-	return &mcpsdk.CallToolResult{
-		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: text}},
-	}, nil, nil
+	return textResult(text), nil, nil
 }
 
 func (e *toolEnv) handleFindCallers(ctx context.Context, _ *mcpsdk.CallToolRequest, in findCallersInput) (*mcpsdk.CallToolResult, any, error) {
@@ -252,16 +231,7 @@ func mapCheckFileError(err error) error {
 }
 
 func checkFileResult(result query.CheckFileResult) (*mcpsdk.CallToolResult, any, error) {
-	if result.Errors == nil {
-		result.Errors = []treesitter.ParseError{}
-	}
-	data, err := json.Marshal(result)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal check file results: %w", err)
-	}
-	return &mcpsdk.CallToolResult{
-		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(data)}},
-	}, nil, nil
+	return textResult(FormatCheckFile(result)), nil, nil
 }
 
 func mapDirectoryResult(result store.DirectoryMap) (*mcpsdk.CallToolResult, any, error) {
@@ -271,13 +241,7 @@ func mapDirectoryResult(result store.DirectoryMap) (*mcpsdk.CallToolResult, any,
 	if result.OutgoingCalls == nil {
 		result.OutgoingCalls = []store.OutgoingCallEntry{}
 	}
-	data, err := json.Marshal(result)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal map directory results: %w", err)
-	}
-	return &mcpsdk.CallToolResult{
-		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(data)}},
-	}, nil, nil
+	return textResult(FormatDirectoryMap(result)), nil, nil
 }
 
 func callersResult(name string, hits []store.CallerHit) (*mcpsdk.CallToolResult, any, error) {
@@ -292,13 +256,7 @@ func callersResult(name string, hits []store.CallerHit) (*mcpsdk.CallToolResult,
 			}},
 		}, nil, nil
 	}
-	data, err := json.Marshal(hits)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal caller hits: %w", err)
-	}
-	return &mcpsdk.CallToolResult{
-		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(data)}},
-	}, nil, nil
+	return textResult(FormatCallers(name, hits)), nil, nil
 }
 
 func (e *toolEnv) handleOutline(ctx context.Context, _ *mcpsdk.CallToolRequest, in outlineInput) (*mcpsdk.CallToolResult, any, error) {
@@ -313,30 +271,44 @@ func outlineResult(entries []store.OutlineEntry) (*mcpsdk.CallToolResult, any, e
 	if entries == nil {
 		entries = []store.OutlineEntry{}
 	}
-	data, err := json.Marshal(entries)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshal outline results: %w", err)
-	}
-	return &mcpsdk.CallToolResult{
-		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(data)}},
-	}, nil, nil
+	return textResult(FormatOutlineEntries(entries)), nil, nil
 }
 
 func (e *toolEnv) handleReadSymbol(ctx context.Context, _ *mcpsdk.CallToolRequest, in readSymbolInput) (*mcpsdk.CallToolResult, any, error) {
-	if e.coordinator != nil {
-		e.coordinator.EnsureFresh(ctx)
+	ids := append([]string{}, in.SymbolIDs...)
+	if strings.TrimSpace(in.SymbolID) != "" {
+		ids = append([]string{in.SymbolID}, ids...)
 	}
 
-	text, err := query.ReadSymbol(ctx, e.store, e.reader, in.SymbolID)
+	slices, err := query.ReadSymbols(ctx, e.store, e.coordinator, e.reader, query.ReadSymbolsOpts{
+		SymbolIDs:      ids,
+		IncludeCallers: in.IncludeCallers,
+		IncludeCallees: in.IncludeCallees,
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidSymbolID) || errors.Is(err, store.ErrSymbolNotFound) {
-			return nil, nil, mapSymbolError(in.SymbolID, err)
+			id := in.SymbolID
+			if id == "" && len(in.SymbolIDs) > 0 {
+				id = in.SymbolIDs[0]
+			}
+			return nil, nil, mapSymbolError(id, err)
 		}
-		return nil, nil, mapReadError(err)
+		if errors.Is(err, read.ErrResponseTooLarge) || errors.Is(err, read.ErrSpanTooLarge) {
+			return nil, nil, mapReadError(err)
+		}
+		if len(slices) == 0 {
+			return nil, nil, err
+		}
+		// Batch partial-total failure: surface formatted errors when present.
+		return textResult(FormatSymbolSlices(slices)), nil, nil
 	}
+	return textResult(FormatSymbolSlices(slices)), nil, nil
+}
+
+func textResult(text string) *mcpsdk.CallToolResult {
 	return &mcpsdk.CallToolResult{
 		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: text}},
-	}, nil, nil
+	}
 }
 
 func mapSymbolError(id string, err error) error {

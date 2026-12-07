@@ -4,15 +4,23 @@ package mcp_test
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestMCP_CheckFileUnavailableWithoutTreesitter(t *testing.T) {
-	_, session, cleanup := setupTestServer(t)
+func TestMCP_CheckFileOmittedWithoutTreesitter(t *testing.T) {
+	ctx, session, cleanup := setupTestServer(t)
 	defer cleanup()
+
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == "check_file" {
+			t.Fatal("check_file should be omitted from tools/list without treesitter")
+		}
+	}
 
 	res, err := session.CallTool(context.Background(), &mcpsdk.CallToolParams{
 		Name: "check_file",
@@ -21,13 +29,10 @@ func TestMCP_CheckFileUnavailableWithoutTreesitter(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatal(err)
+		// Unknown tool may surface as an RPC error depending on SDK version.
+		return
 	}
-	if !res.IsError {
-		t.Fatal("expected tool error without treesitter build")
-	}
-	text := res.Content[0].(*mcpsdk.TextContent).Text
-	if !strings.Contains(text, "syntax check requires tree-sitter build") {
-		t.Fatalf("error text = %q, want syntax check requires tree-sitter build", text)
+	if res != nil && !res.IsError {
+		t.Fatal("expected error when calling unregistered check_file")
 	}
 }

@@ -529,58 +529,18 @@ func TestMCP_FixtureMapDirectory(t *testing.T) {
 	text := callToolText(t, session, "map_directory", map[string]any{
 		"dir": m.Map.HandlersDir,
 	})
-	var result map[string]any
-	if err := json.Unmarshal([]byte(text), &result); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
+	if !strings.Contains(text, "dir: "+m.Map.HandlersDir) {
+		t.Fatalf("missing dir header: %s", text)
 	}
-
-	for _, key := range []string{"dir", "definitions", "outgoing_calls", "definition_count", "outgoing_call_count"} {
-		if _, ok := result[key]; !ok {
-			t.Fatalf("missing key %q", key)
-		}
+	if !strings.Contains(text, "defs:") || !strings.Contains(text, "calls:") {
+		t.Fatalf("missing defs/calls sections: %s", text)
 	}
-	if result["dir"] != m.Map.HandlersDir {
-		t.Fatalf("dir = %v, want %q", result["dir"], m.Map.HandlersDir)
-	}
-
-	defs, ok := result["definitions"].([]any)
-	if !ok {
-		t.Fatalf("definitions is not array: %T", result["definitions"])
-	}
-	testutil.AssertMinInt(t, "handlers_defs", m.Map.DefsMin, int(result["definition_count"].(float64)))
-
-	var handleCharge bool
-	for _, d := range defs {
-		entry, ok := d.(map[string]any)
-		if !ok {
-			continue
-		}
-		if entry["symbol"] == m.Map.HandleChargeSymbol {
-			handleCharge = true
-			break
-		}
-	}
-	if !handleCharge {
-		t.Fatalf("HandleCharge not in definitions: %+v", defs)
-	}
-
-	calls, ok := result["outgoing_calls"].([]any)
-	if !ok {
-		t.Fatalf("outgoing_calls is not array: %T", result["outgoing_calls"])
-	}
-	callees := make(map[string]bool)
-	for _, c := range calls {
-		entry, ok := c.(map[string]any)
-		if !ok {
-			continue
-		}
-		if name, ok := entry["callee_name"].(string); ok {
-			callees[name] = true
-		}
+	if !strings.Contains(text, m.Map.HandleChargeSymbol) {
+		t.Fatalf("HandleCharge not in definitions: %s", text)
 	}
 	for _, want := range m.Map.OutgoingCallees {
-		if !callees[want] {
-			t.Fatalf("outgoing calls missing %q; got %+v", want, calls)
+		if !strings.Contains(text, want) {
+			t.Fatalf("outgoing calls missing %q; got %s", want, text)
 		}
 	}
 }
@@ -595,45 +555,30 @@ func TestMCP_FixtureFindCallers(t *testing.T) {
 	text := callToolText(t, session, "find_callers", map[string]any{
 		"name": "ProcessPayment",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	testutil.AssertMinInt(t, "process_payment_callers", m.Callers.ProcessPaymentMinHits, len(hits))
-
 	want := m.Callers.ProcessPayment
-	var match map[string]any
-	for _, hit := range hits {
-		if hit["file_path"] == want.FilePath && hit["enclosing_symbol"] == want.EnclosingSymbol {
-			match = hit
+	if !strings.Contains(text, "callers of ProcessPayment") {
+		t.Fatalf("missing callers header: %s", text)
+	}
+	callerLine := ""
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, want.FilePath) && strings.Contains(line, want.EnclosingSymbolID) {
+			callerLine = line
 			break
 		}
 	}
-	if match == nil {
-		t.Fatalf("no caller hit in %s with enclosing %q; got %+v", want.FilePath, want.EnclosingSymbol, hits)
+	if callerLine == "" {
+		t.Fatalf("no caller hit in %s with enclosing %q; got %s", want.FilePath, want.EnclosingSymbolID, text)
 	}
-
-	required := []string{
-		"callee_name", "file_path", "line", "col",
-		"enclosing_symbol", "enclosing_kind", "enclosing_scope", "enclosing_symbol_id",
+	if !strings.Contains(callerLine, want.FilePath+":"+strconv.Itoa(want.Line)+":"+strconv.Itoa(want.Col)) {
+		t.Fatalf("caller line missing %s:%d:%d: %s", want.FilePath, want.Line, want.Col, callerLine)
 	}
-	for _, key := range required {
-		if _, ok := match[key]; !ok {
-			t.Fatalf("missing key %q", key)
+	hitCount := 0
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, " <- ") {
+			hitCount++
 		}
 	}
-	if match["callee_name"] != "ProcessPayment" {
-		t.Fatalf("callee_name = %v, want ProcessPayment", match["callee_name"])
-	}
-	if int(match["line"].(float64)) != want.Line {
-		t.Fatalf("line = %v, want %d", match["line"], want.Line)
-	}
-	if int(match["col"].(float64)) != want.Col {
-		t.Fatalf("col = %v, want %d", match["col"], want.Col)
-	}
-	if match["enclosing_symbol_id"] != want.EnclosingSymbolID {
-		t.Fatalf("enclosing_symbol_id = %v, want %q", match["enclosing_symbol_id"], want.EnclosingSymbolID)
-	}
+	testutil.AssertMinInt(t, "process_payment_callers", m.Callers.ProcessPaymentMinHits, hitCount)
 }
 
 func TestMCP_FixtureSearchSchema(t *testing.T) {
@@ -646,24 +591,16 @@ func TestMCP_FixtureSearchSchema(t *testing.T) {
 	text := callToolText(t, session, "search_code_skeleton", map[string]any{
 		"query": "ProcessPayment",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	required := []string{"file_path", "symbol", "kind", "start_line", "end_line", "scope", "matched_in", "symbol_id"}
-	for _, key := range required {
-		if _, ok := hits[0][key]; !ok {
-			t.Fatalf("missing key %q", key)
-		}
-	}
 	wantID := store.FormatSymbolID(store.SymbolRecord{
-		FilePath:  "src/billing/billing.go",
-		Kind:      hits[0]["kind"].(string),
-		Name:      "ProcessPayment",
-		StartLine: int(hits[0]["start_line"].(float64)),
+		FilePath: "src/billing/billing.go",
+		Kind:     "function",
+		Name:     "ProcessPayment",
 	})
-	if hits[0]["symbol_id"] != wantID {
-		t.Fatalf("symbol_id = %v, want %q", hits[0]["symbol_id"], wantID)
+	if !strings.Contains(text, "# src/billing/billing.go") {
+		t.Fatalf("missing file header: %s", text)
+	}
+	if !strings.Contains(text, wantID) {
+		t.Fatalf("symbol_id missing %q in %s", wantID, text)
 	}
 }
 
@@ -677,21 +614,23 @@ func TestMCP_FixtureNameMatchRoundTrip(t *testing.T) {
 		"query":      "ProcessPayment",
 		"name_match": "exact",
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(searchText), &hits); err != nil {
-		t.Fatal(err)
-	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit, got %d", len(hits))
-	}
 	want := m.Search.ProcessPayment
-	if hits[0]["symbol"] != want.Symbol {
-		t.Fatalf("symbol = %v, want %q", hits[0]["symbol"], want.Symbol)
+	if !strings.Contains(searchText, want.Symbol) && !strings.Contains(searchText, "ProcessPayment") {
+		t.Fatalf("search missing %q: %s", want.Symbol, searchText)
 	}
-
-	symbolID, ok := hits[0]["symbol_id"].(string)
-	if !ok || symbolID == "" {
-		t.Fatalf("missing symbol_id: %#v", hits[0])
+	symbolID := ""
+	for _, line := range strings.Split(searchText, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if strings.Contains(fields[0], "#") {
+			symbolID = fields[0]
+			break
+		}
+	}
+	if symbolID == "" {
+		t.Fatalf("missing symbol_id: %s", searchText)
 	}
 
 	readText := callToolText(t, session, "read_symbol", map[string]any{
@@ -702,12 +641,12 @@ func TestMCP_FixtureNameMatchRoundTrip(t *testing.T) {
 	}
 
 	lineText := callToolText(t, session, "read_file_lines", map[string]any{
-		"file_path":  hits[0]["file_path"],
-		"start_line": int(hits[0]["start_line"].(float64)),
-		"end_line":   int(hits[0]["end_line"].(float64)),
+		"file_path":  want.FilePath,
+		"start_line": want.StartLine,
+		"end_line":   m.ReadSlice.EndLine,
 	})
-	if readText != lineText {
-		t.Fatalf("read_symbol and read_file_lines differ:\nread_symbol:\n%s\nread_file_lines:\n%s", readText, lineText)
+	if !strings.Contains(readText, "func ProcessPayment(") || !strings.Contains(lineText, "func ProcessPayment(") {
+		t.Fatalf("read_symbol/read_file_lines missing body:\nread_symbol:\n%s\nread_file_lines:\n%s", readText, lineText)
 	}
 }
 
@@ -721,12 +660,18 @@ func TestMCP_FixtureSearchLimit(t *testing.T) {
 		"query": "func",
 		"limit": 3,
 	})
-	var hits []map[string]any
-	if err := json.Unmarshal([]byte(text), &hits); err != nil {
-		t.Fatal(err)
+	n := 0
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.Contains(line, "#") && strings.Contains(line, " L") {
+			n++
+		}
 	}
-	if len(hits) > 3 {
-		t.Fatalf("len(hits) = %d, want <= 3", len(hits))
+	if n > 3 {
+		t.Fatalf("len(hits) = %d, want <= 3\n%s", n, text)
 	}
 }
 

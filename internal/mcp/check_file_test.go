@@ -4,7 +4,6 @@ package mcp_test
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,16 +67,8 @@ func TestMCP_CheckFileValid(t *testing.T) {
 	text := callToolText(t, session, "check_file", map[string]any{
 		"file_path": "main.go",
 	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(text), &result); err != nil {
-		t.Fatalf("check_file response is not JSON object: %v\nbody: %s", err, text)
-	}
-	if result["file_path"] != "main.go" {
-		t.Fatalf("file_path = %v, want main.go", result["file_path"])
-	}
-	if result["ok"] != true {
-		t.Fatalf("ok = %v, want true; errors = %v", result["ok"], result["errors"])
+	if text != "ok main.go" {
+		t.Fatalf("check_file = %q, want ok main.go", text)
 	}
 }
 
@@ -88,17 +79,11 @@ func TestMCP_CheckFileBroken(t *testing.T) {
 	text := callToolText(t, session, "check_file", map[string]any{
 		"file_path": "broken.go",
 	})
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(text), &result); err != nil {
-		t.Fatal(err)
+	if !strings.HasPrefix(text, "errors broken.go (") {
+		t.Fatalf("check_file = %q, want errors broken.go (...)", text)
 	}
-	if result["ok"] != false {
-		t.Fatalf("ok = %v, want false", result["ok"])
-	}
-	errs, ok := result["errors"].([]any)
-	if !ok || len(errs) == 0 {
-		t.Fatalf("expected errors array, got %#v", result["errors"])
+	if !strings.Contains(text, "  L") {
+		t.Fatalf("expected error line details: %s", text)
 	}
 }
 

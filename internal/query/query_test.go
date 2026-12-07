@@ -3,6 +3,8 @@ package query_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stubbies/litos-mcp/internal/index"
@@ -97,8 +99,8 @@ func TestReadSymbol_RoundTrip(t *testing.T) {
 	defer cleanup()
 
 	hits, err := query.Search(ctx, st, coord, query.SearchOpts{
-		Query:      "ProcessPayment",
-		NameMatch:  "exact",
+		Query:     "ProcessPayment",
+		NameMatch: "exact",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +115,78 @@ func TestReadSymbol_RoundTrip(t *testing.T) {
 	}
 	if text == "" {
 		t.Fatal("expected non-empty symbol text")
+	}
+}
+
+func TestReadSymbols_BatchPartialFailureAndHop(t *testing.T) {
+	ctx, st, reader, coord, cleanup := setupQueryFixture(t)
+	defer cleanup()
+
+	slices, err := query.ReadSymbols(ctx, st, coord, reader, query.ReadSymbolsOpts{
+		SymbolIDs: []string{
+			"src/billing/billing.go#function#ProcessPayment",
+			"src/billing/billing.go#function#DoesNotExist",
+			"src/handlers/payment.go#function#PaymentHandler.HandleCharge",
+		},
+		IncludeCallers: true,
+		IncludeCallees: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(slices) != 3 {
+		t.Fatalf("len(slices) = %d, want 3", len(slices))
+	}
+
+	var payment, missing, handle *query.SymbolSlice
+	for i := range slices {
+		switch {
+		case slices[i].Error != "" && strings.Contains(slices[i].SymbolID, "DoesNotExist"):
+			missing = &slices[i]
+		case strings.Contains(slices[i].SymbolID, "ProcessPayment"):
+			payment = &slices[i]
+		case strings.Contains(slices[i].SymbolID, "HandleCharge"):
+			handle = &slices[i]
+		}
+	}
+	if payment == nil || payment.Source == "" || payment.Error != "" {
+		t.Fatalf("ProcessPayment slice = %+v", payment)
+	}
+	if missing == nil || missing.Error == "" {
+		t.Fatalf("expected missing symbol error, got %+v", missing)
+	}
+	if handle == nil || handle.Source == "" {
+		t.Fatalf("HandleCharge slice = %+v", handle)
+	}
+	if payment.Callers == nil || len(payment.Callers) < 1 {
+		t.Fatalf("expected callers on ProcessPayment, got %+v", payment.Callers)
+	}
+	if handle.Callees == nil {
+		t.Fatal("expected callees slice on HandleCharge")
+	}
+	var sawProcessPayment bool
+	for _, c := range handle.Callees {
+		if c.CalleeName == "ProcessPayment" {
+			sawProcessPayment = true
+			break
+		}
+	}
+	if !sawProcessPayment {
+		t.Fatalf("HandleCharge callees missing ProcessPayment: %+v", handle.Callees)
+	}
+}
+
+func TestReadSymbols_MaxCap(t *testing.T) {
+	ctx, st, reader, coord, cleanup := setupQueryFixture(t)
+	defer cleanup()
+
+	ids := make([]string, query.MaxReadSymbols+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("src/billing/billing.go#function#Sym%d", i)
+	}
+	_, err := query.ReadSymbols(ctx, st, coord, reader, query.ReadSymbolsOpts{SymbolIDs: ids})
+	if err == nil {
+		t.Fatal("expected error when exceeding MaxReadSymbols")
 	}
 }
 

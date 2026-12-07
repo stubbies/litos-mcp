@@ -14,7 +14,7 @@ Usage:
   litos-mcp version                         Print build and runtime information
   litos-mcp search QUERY [--limit N] [--json]
   litos-mcp outline FILE [--json]
-  litos-mcp read-symbol ID [--json]
+  litos-mcp read-symbol ID [ID2 ...] [--callers] [--callees] [--json]
   litos-mcp find-callers NAME [--dir D] [--limit N] [--json]
   litos-mcp map-dir DIR [--json]
   litos-mcp check FILE [--json]

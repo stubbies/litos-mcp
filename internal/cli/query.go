@@ -96,17 +96,18 @@ func runOutline(args []string) error {
 }
 
 func runReadSymbol(args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("read-symbol: requires a symbol_id argument")
-	}
-	symbolID := args[0]
-
 	fs := flag.NewFlagSet("read-symbol", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	rootFlag := fs.String("root", "", "repo root (default: git root or cwd)")
+	includeCallers := fs.Bool("callers", false, "include 1-hop callers for each symbol")
+	includeCallees := fs.Bool("callees", false, "include callees invoked inside each symbol")
 	jsonOut := fs.Bool("json", false, "emit JSON to stdout")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	ids := fs.Args()
+	if len(ids) == 0 {
+		return fmt.Errorf("read-symbol: requires a symbol_id argument")
 	}
 
 	env, err := openRepo(*rootFlag)
@@ -115,18 +116,70 @@ func runReadSymbol(args []string) error {
 	}
 	defer env.close()
 
-	text, err := query.ReadSymbol(context.Background(), env.store, env.reader, symbolID)
+	// Preserve single-ID raw text output when no 1-hop flags are set.
+	if len(ids) == 1 && !*includeCallers && !*includeCallees && !*jsonOut {
+		text, err := query.ReadSymbol(context.Background(), env.store, env.reader, ids[0])
+		if err != nil {
+			return mapQuerySymbolError(ids[0], err)
+		}
+		fmt.Print(text)
+		return nil
+	}
+
+	slices, err := query.ReadSymbols(context.Background(), env.store, env.coordinator, env.reader, query.ReadSymbolsOpts{
+		SymbolIDs:      ids,
+		IncludeCallers: *includeCallers,
+		IncludeCallees: *includeCallees,
+	})
 	if err != nil {
-		return mapQuerySymbolError(symbolID, err)
+		if errors.Is(err, store.ErrInvalidSymbolID) || errors.Is(err, store.ErrSymbolNotFound) {
+			return mapQuerySymbolError(ids[0], err)
+		}
+		if len(slices) == 0 {
+			return err
+		}
 	}
 
 	if *jsonOut {
-		return emitJSON(map[string]string{
-			"symbol_id": symbolID,
-			"text":      text,
-		})
+		if len(ids) == 1 && !*includeCallers && !*includeCallees && len(slices) == 1 && slices[0].Error == "" {
+			return emitJSON(map[string]string{
+				"symbol_id": slices[0].SymbolID,
+				"text":      slices[0].Source,
+			})
+		}
+		return emitJSON(slices)
 	}
-	fmt.Print(text)
+
+	for i, s := range slices {
+		if i > 0 {
+			fmt.Println()
+		}
+		if s.Error != "" {
+			fmt.Printf("=== %s ===\nerror: %s\n", s.SymbolID, s.Error)
+			continue
+		}
+		fmt.Printf("=== %s (L%d-%d) ===\n", s.SymbolID, s.StartLine, s.EndLine)
+		fmt.Print(s.Source)
+		if !strings.HasSuffix(s.Source, "\n") {
+			fmt.Println()
+		}
+		if s.Callers != nil {
+			fmt.Printf("callers (%d):\n", len(s.Callers))
+			for _, h := range s.Callers {
+				enclosing := h.EnclosingSymbolID
+				if enclosing == "" {
+					enclosing = h.EnclosingSymbol
+				}
+				fmt.Printf("  %s:%d <- %s\n", h.FilePath, h.Line, enclosing)
+			}
+		}
+		if s.Callees != nil {
+			fmt.Printf("callees (%d):\n", len(s.Callees))
+			for _, c := range s.Callees {
+				fmt.Printf("  %s:%d %s\n", c.FilePath, c.Line, c.CalleeName)
+			}
+		}
+	}
 	return nil
 }
 
