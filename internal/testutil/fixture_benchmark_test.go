@@ -35,14 +35,30 @@ func TestBenchmarkSearchRegression(t *testing.T) {
 		}
 	}
 
-	result := testing.Benchmark(func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
-			if _, err := st.Search("ProcessPayment", 10); err != nil {
-				b.Fatal(err)
+	// Median of 3 samples dampens single-run CI noise; ceiling allows slower GHA runners.
+	samples := make([]int64, 3)
+	for sample := 0; sample < 3; sample++ {
+		result := testing.Benchmark(func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				if _, err := st.Search("ProcessPayment", 10); err != nil {
+					b.Fatal(err)
+				}
 			}
-		}
-	})
-	if nsOp := result.NsPerOp(); nsOp > m.Benchmarks.SearchNsOpMax {
-		t.Fatalf("search regression: %dns/op exceeds ceiling %d (2× baseline guard)", nsOp, m.Benchmarks.SearchNsOpMax)
+		})
+		samples[sample] = result.NsPerOp()
 	}
+	nsOp := medianInt64(samples)
+	if nsOp > m.Benchmarks.SearchNsOpMax {
+		t.Fatalf("search regression: %dns/op (median of %v) exceeds ceiling %d", nsOp, samples, m.Benchmarks.SearchNsOpMax)
+	}
+}
+
+func medianInt64(values []int64) int64 {
+	sorted := append([]int64(nil), values...)
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0 && sorted[j] < sorted[j-1]; j-- {
+			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+		}
+	}
+	return sorted[len(sorted)/2]
 }

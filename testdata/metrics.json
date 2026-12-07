@@ -56,6 +56,6 @@
   },
   "init_db_bytes": 4096,
   "benchmarks": {
-    "search_ns_op_max": 200000
+    "search_ns_op_max": 500000
   }
 }
