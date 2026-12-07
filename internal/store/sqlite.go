@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -95,9 +96,9 @@ func RemoveCache(repoRoot string) (removed []string, err error) {
 	return removed, nil
 }
 
-// UpsertFile atomically replaces symbols and call sites for a file and updates file metadata.
-// One transaction per file: DELETE existing rows → INSERT symbols → INSERT call sites → upsert files row.
-func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []CallSiteRecord) error {
+// UpsertFile atomically replaces symbols, call sites, and imports for a file and updates file metadata.
+// One transaction per file: DELETE existing rows → INSERT symbols → INSERT call sites → INSERT imports → upsert files row.
+func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []CallSiteRecord, imports []FileImport) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -113,10 +114,16 @@ func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []Ca
 	if _, err := tx.Exec(`DELETE FROM call_sites WHERE file_path = ?`, meta.Path); err != nil {
 		return fmt.Errorf("delete call sites for %s: %w", meta.Path, err)
 	}
+	if _, err := tx.Exec(`DELETE FROM file_imports WHERE file_path = ?`, meta.Path); err != nil {
+		return fmt.Errorf("delete file imports for %s: %w", meta.Path, err)
+	}
+
+	fileClass := ClassifyFilePath(meta.Path)
 
 	stmt, err := tx.Prepare(`
-		INSERT INTO symbols (name, file_path, kind, scope, start_line, end_line, start_byte, end_byte, ordinal, signature, doc_comment)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO symbols (name, file_path, kind, scope, start_line, end_line, start_byte, end_byte,
+			ordinal, signature, doc_comment, name_tokens, file_class)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare symbol insert: %w", err)
@@ -124,6 +131,13 @@ func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []Ca
 	defer stmt.Close()
 
 	symbols = AssignOrdinals(append([]SymbolRecord(nil), symbols...))
+	for i := range symbols {
+		symbols[i].FilePath = meta.Path
+		if symbols[i].NameTokens == "" {
+			symbols[i].NameTokens = NameTokensFor(symbols[i].Name, symbols[i].Scope)
+		}
+		symbols[i].FileClass = fileClass
+	}
 	for _, sym := range symbols {
 		ordinal := sym.Ordinal
 		if ordinal <= 0 {
@@ -132,15 +146,16 @@ func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []Ca
 		startByte, endByte := symbolByteColumns(sym)
 		if _, err := stmt.Exec(
 			sym.Name, meta.Path, sym.Kind, sym.Scope, sym.StartLine, sym.EndLine,
-			startByte, endByte, ordinal, sym.Signature, sym.DocComment,
+			startByte, endByte, ordinal, sym.Signature, sym.DocComment, sym.NameTokens, fileClass,
 		); err != nil {
 			return fmt.Errorf("insert symbol %q in %s: %w", sym.Name, meta.Path, err)
 		}
 	}
 
 	callStmt, err := tx.Prepare(`
-		INSERT INTO call_sites (callee_name, file_path, line, col, enclosing_name, enclosing_kind, enclosing_scope)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO call_sites (callee_name, file_path, line, col, enclosing_name, enclosing_kind, enclosing_scope,
+			qualifier, enclosing_symbol_id, file_class)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare call site insert: %w", err)
@@ -148,12 +163,48 @@ func (s *Store) UpsertFile(meta FileMeta, symbols []SymbolRecord, callSites []Ca
 	defer callStmt.Close()
 
 	for _, call := range callSites {
-		enclosingName, enclosingKind, enclosingScope := ResolveEnclosingSymbol(symbols, call.Line)
+		enclosingName, enclosingKind, enclosingScope := call.EnclosingName, call.EnclosingKind, call.EnclosingScope
+		enclosingID := call.EnclosingSymbolID
+		if enclosingName == "" && enclosingID == "" {
+			if enc := ResolveEnclosingSymbolRecord(symbols, call.Line); enc != nil {
+				enclosingName, enclosingKind, enclosingScope = enc.Name, enc.Kind, enc.Scope
+				enclosingID = FormatSymbolID(*enc)
+			}
+		} else if enclosingID == "" {
+			if enc := ResolveEnclosingSymbolRecord(symbols, call.Line); enc != nil {
+				enclosingID = FormatSymbolID(*enc)
+				if enclosingName == "" {
+					enclosingName, enclosingKind, enclosingScope = enc.Name, enc.Kind, enc.Scope
+				}
+			}
+		}
+		qualifier := call.Qualifier
 		if _, err := callStmt.Exec(
 			call.CalleeName, meta.Path, call.Line, call.Col,
 			enclosingName, enclosingKind, enclosingScope,
+			qualifier, enclosingID, fileClass,
 		); err != nil {
 			return fmt.Errorf("insert call site %q in %s:%d: %w", call.CalleeName, meta.Path, call.Line, err)
+		}
+	}
+
+	if len(imports) > 0 {
+		impStmt, err := tx.Prepare(`
+			INSERT INTO file_imports (file_path, local_name, import_path) VALUES (?, ?, ?)
+		`)
+		if err != nil {
+			return fmt.Errorf("prepare file import insert: %w", err)
+		}
+		defer impStmt.Close()
+		for _, imp := range imports {
+			local := imp.LocalName
+			path := imp.ImportPath
+			if local == "" || path == "" {
+				continue
+			}
+			if _, err := impStmt.Exec(meta.Path, local, path); err != nil {
+				return fmt.Errorf("insert file import %q in %s: %w", local, meta.Path, err)
+			}
 		}
 	}
 
@@ -186,6 +237,9 @@ func (s *Store) RemoveFile(path string) error {
 	}
 	if _, err := tx.Exec(`DELETE FROM call_sites WHERE file_path = ?`, path); err != nil {
 		return fmt.Errorf("delete call sites for %s: %w", path, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM file_imports WHERE file_path = ?`, path); err != nil {
+		return fmt.Errorf("delete file imports for %s: %w", path, err)
 	}
 	if _, err := tx.Exec(`DELETE FROM files WHERE path = ?`, path); err != nil {
 		return fmt.Errorf("delete file row for %s: %w", path, err)
@@ -303,42 +357,55 @@ func (s *Store) CallSiteCount() (int, error) {
 // FindCallers returns call sites that invoke the given callee name (exact, case-sensitive).
 // dir, when non-empty, limits results to file_path values with that repo-relative prefix.
 func (s *Store) FindCallers(name string, dir string, limit int) ([]CallerHit, error) {
-	name = strings.TrimSpace(name)
+	return s.FindCallersWithOptions(FindCallersOptions{Name: name, Dir: dir, Limit: limit})
+}
+
+// FindCallersWithOptions returns ranked call sites for a callee, optionally filtering tests
+// and scoring hits against a target symbol via qualifier + file_imports.
+func (s *Store) FindCallersWithOptions(opts FindCallersOptions) ([]CallerHit, error) {
+	name := strings.TrimSpace(opts.Name)
 	if name == "" {
 		return nil, nil
 	}
+	limit := opts.Limit
 	if limit <= 0 {
 		limit = 20
 	}
 
-	dir = strings.Trim(strings.TrimSpace(dir), "/")
+	dir := strings.Trim(strings.TrimSpace(opts.Dir), "/")
+	includeTests := opts.IncludeTests || IsTestDirectory(dir)
 
 	var (
-		sql  string
-		args []any
+		query string
+		args  []any
 	)
-	if dir == "" {
-		sql = `
-			SELECT callee_name, file_path, line, col, enclosing_name, enclosing_kind, enclosing_scope
-			FROM call_sites
-			WHERE callee_name = ?
-			ORDER BY file_path, line, col
-			LIMIT ?
-		`
-		args = []any{name, limit}
-	} else {
-		prefix := dir + "/"
-		sql = `
-			SELECT callee_name, file_path, line, col, enclosing_name, enclosing_kind, enclosing_scope
-			FROM call_sites
-			WHERE callee_name = ? AND (file_path = ? OR file_path LIKE ? ESCAPE '\')
-			ORDER BY file_path, line, col
-			LIMIT ?
-		`
-		args = []any{name, dir, escapeLike(prefix) + "%", limit}
+	classFilter := ""
+	if !includeTests {
+		classFilter = " AND file_class = 0"
 	}
 
-	rows, err := s.db.Query(sql, args...)
+	if dir == "" {
+		query = `
+			SELECT callee_name, file_path, line, col, qualifier,
+				enclosing_name, enclosing_kind, enclosing_scope, enclosing_symbol_id, file_class
+			FROM call_sites
+			WHERE callee_name = ?` + classFilter + `
+			ORDER BY file_path, line, col
+		`
+		args = []any{name}
+	} else {
+		prefix := dir + "/"
+		query = `
+			SELECT callee_name, file_path, line, col, qualifier,
+				enclosing_name, enclosing_kind, enclosing_scope, enclosing_symbol_id, file_class
+			FROM call_sites
+			WHERE callee_name = ? AND (file_path = ? OR file_path LIKE ? ESCAPE '\')` + classFilter + `
+			ORDER BY file_path, line, col
+		`
+		args = []any{name, dir, escapeLike(prefix) + "%"}
+	}
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("find callers for %q: %w", name, err)
 	}
@@ -348,8 +415,8 @@ func (s *Store) FindCallers(name string, dir string, limit int) ([]CallerHit, er
 	for rows.Next() {
 		var hit CallerHit
 		if err := rows.Scan(
-			&hit.CalleeName, &hit.FilePath, &hit.Line, &hit.Col,
-			&hit.EnclosingSymbol, &hit.EnclosingKind, &hit.EnclosingScope,
+			&hit.CalleeName, &hit.FilePath, &hit.Line, &hit.Col, &hit.Qualifier,
+			&hit.EnclosingSymbol, &hit.EnclosingKind, &hit.EnclosingScope, &hit.EnclosingSymbolID, &hit.FileClass,
 		); err != nil {
 			return nil, fmt.Errorf("scan caller hit: %w", err)
 		}
@@ -359,8 +426,14 @@ func (s *Store) FindCallers(name string, dir string, limit int) ([]CallerHit, er
 		return nil, fmt.Errorf("iterate caller hits: %w", err)
 	}
 
+	// Zero-surprise fallback: retry with tests when production-only returned nothing.
+	if !includeTests && len(hits) == 0 {
+		opts.IncludeTests = true
+		return s.FindCallersWithOptions(opts)
+	}
+
 	for i := range hits {
-		if hits[i].EnclosingSymbol == "" {
+		if hits[i].EnclosingSymbolID != "" || hits[i].EnclosingSymbol == "" {
 			continue
 		}
 		id, err := s.resolveEnclosingSymbolID(
@@ -371,7 +444,148 @@ func (s *Store) FindCallers(name string, dir string, limit int) ([]CallerHit, er
 		}
 		hits[i].EnclosingSymbolID = id
 	}
+
+	if opts.Target != nil {
+		importsByFile, err := s.listFileImportsForHits(hits)
+		if err != nil {
+			return nil, err
+		}
+		for i := range hits {
+			hits[i].Confidence = scoreCallerHit(hits[i], *opts.Target, importsByFile[hits[i].FilePath])
+		}
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].Confidence != hits[j].Confidence {
+				return hits[i].Confidence > hits[j].Confidence
+			}
+			if hits[i].FileClass != hits[j].FileClass {
+				return hits[i].FileClass < hits[j].FileClass
+			}
+			if hits[i].FilePath != hits[j].FilePath {
+				return hits[i].FilePath < hits[j].FilePath
+			}
+			return hits[i].Line < hits[j].Line
+		})
+	}
+
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
 	return hits, nil
+}
+
+func (s *Store) resolveEnclosingSymbolID(filePath, name, kind, scope string, line int) (string, error) {
+	var rec SymbolRecord
+	err := s.db.QueryRow(`
+		SELECT name, file_path, kind, scope, start_line, end_line, ordinal, signature, doc_comment
+		FROM symbols
+		WHERE file_path = ? AND name = ? AND kind = ? AND COALESCE(scope, '') = ?
+			AND start_line <= ? AND end_line >= ?
+		ORDER BY (end_line - start_line) ASC
+		LIMIT 1
+	`, filePath, name, kind, scope, line, line).Scan(
+		&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine,
+		&rec.Ordinal, &rec.Signature, &rec.DocComment,
+	)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve enclosing symbol id: %w", err)
+	}
+	return FormatSymbolID(rec), nil
+}
+
+func (s *Store) listFileImportsForHits(hits []CallerHit) (map[string][]FileImport, error) {
+	out := make(map[string][]FileImport)
+	seen := make(map[string]struct{})
+	for _, h := range hits {
+		if _, ok := seen[h.FilePath]; ok {
+			continue
+		}
+		seen[h.FilePath] = struct{}{}
+		imps, err := s.ListFileImports(h.FilePath)
+		if err != nil {
+			return nil, err
+		}
+		out[h.FilePath] = imps
+	}
+	return out, nil
+}
+
+// ListFileImports returns import bindings for a file.
+func (s *Store) ListFileImports(filePath string) ([]FileImport, error) {
+	rows, err := s.db.Query(`
+		SELECT file_path, local_name, import_path
+		FROM file_imports
+		WHERE file_path = ?
+		ORDER BY local_name, import_path
+	`, filePath)
+	if err != nil {
+		return nil, fmt.Errorf("list file imports for %s: %w", filePath, err)
+	}
+	defer rows.Close()
+
+	var imports []FileImport
+	for rows.Next() {
+		var imp FileImport
+		if err := rows.Scan(&imp.FilePath, &imp.LocalName, &imp.ImportPath); err != nil {
+			return nil, fmt.Errorf("scan file import: %w", err)
+		}
+		imports = append(imports, imp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate file imports: %w", err)
+	}
+	return imports, nil
+}
+
+func scoreCallerHit(hit CallerHit, target SymbolRecord, imports []FileImport) int {
+	targetDir := filepath.ToSlash(filepath.Dir(target.FilePath))
+	hitDir := filepath.ToSlash(filepath.Dir(hit.FilePath))
+	targetPkg := filepath.Base(targetDir)
+
+	qual := hit.Qualifier
+	if qual == "" {
+		if hitDir == targetDir {
+			return 3
+		}
+		return 1
+	}
+	if qual == "this" || qual == "self" {
+		if hit.FilePath == target.FilePath {
+			return 3
+		}
+		return 1
+	}
+	for _, imp := range imports {
+		if imp.LocalName == qual && importResolvesTo(imp.ImportPath, targetDir, targetPkg) {
+			return 3
+		}
+	}
+	if qual == targetPkg || (target.Scope != "" && qual == target.Scope) {
+		return 2
+	}
+	return 1
+}
+
+func importResolvesTo(importPath, targetDir, targetPkg string) bool {
+	p := filepath.ToSlash(strings.Trim(importPath, `"'`))
+	if p == "" {
+		return false
+	}
+	base := filepath.Base(p)
+	if base == targetPkg {
+		return true
+	}
+	td := strings.Trim(targetDir, "/")
+	if td == base || strings.HasSuffix(td, "/"+base) {
+		return true
+	}
+	// Relative imports like ./billing or ../billing
+	if strings.HasPrefix(p, ".") {
+		return base == targetPkg
+	}
+	return false
 }
 
 // ListOutgoingCallsInRange returns call sites in filePath whose line is within [startLine, endLine].
@@ -381,8 +595,7 @@ func (s *Store) ListOutgoingCallsInRange(filePath string, startLine, endLine int
 	}
 
 	rows, err := s.db.Query(`
-		SELECT callee_name, file_path, line,
-			MIN(col), MIN(enclosing_name), MIN(enclosing_kind), MIN(enclosing_scope)
+		SELECT callee_name, file_path, line, MIN(enclosing_symbol_id)
 		FROM call_sites
 		WHERE file_path = ? AND line BETWEEN ? AND ?
 		GROUP BY callee_name, file_path, line
@@ -395,24 +608,9 @@ func (s *Store) ListOutgoingCallsInRange(filePath string, startLine, endLine int
 
 	var calls []OutgoingCallEntry
 	for rows.Next() {
-		var (
-			calleeName, path, enclosingName, enclosingKind, enclosingScope string
-			line, col                                                      int
-		)
-		if err := rows.Scan(&calleeName, &path, &line, &col, &enclosingName, &enclosingKind, &enclosingScope); err != nil {
+		var entry OutgoingCallEntry
+		if err := rows.Scan(&entry.CalleeName, &entry.FilePath, &entry.Line, &entry.EnclosingSymbolID); err != nil {
 			return nil, fmt.Errorf("scan outgoing call in range: %w", err)
-		}
-		entry := OutgoingCallEntry{
-			CalleeName: calleeName,
-			FilePath:   path,
-			Line:       line,
-		}
-		if enclosingName != "" {
-			id, err := s.resolveEnclosingSymbolID(path, enclosingName, enclosingKind, enclosingScope, line)
-			if err != nil {
-				return nil, err
-			}
-			entry.EnclosingSymbolID = id
 		}
 		calls = append(calls, entry)
 	}
@@ -514,8 +712,7 @@ func (s *Store) mapDirectoryDefinitions(where string, args []any, limit int) ([]
 
 func (s *Store) mapDirectoryOutgoingCalls(where string, args []any, limit int) ([]OutgoingCallEntry, error) {
 	sql := fmt.Sprintf(`
-		SELECT callee_name, file_path, line,
-			MIN(col), MIN(enclosing_name), MIN(enclosing_kind), MIN(enclosing_scope)
+		SELECT callee_name, file_path, line, MIN(enclosing_symbol_id)
 		FROM call_sites
 		WHERE %s
 		GROUP BY callee_name, file_path, line
@@ -532,25 +729,9 @@ func (s *Store) mapDirectoryOutgoingCalls(where string, args []any, limit int) (
 
 	var calls []OutgoingCallEntry
 	for rows.Next() {
-		var (
-			calleeName, filePath, enclosingName, enclosingKind, enclosingScope string
-			line, col                                                          int
-		)
-		if err := rows.Scan(&calleeName, &filePath, &line, &col, &enclosingName, &enclosingKind, &enclosingScope); err != nil {
+		var entry OutgoingCallEntry
+		if err := rows.Scan(&entry.CalleeName, &entry.FilePath, &entry.Line, &entry.EnclosingSymbolID); err != nil {
 			return nil, fmt.Errorf("scan map outgoing call: %w", err)
-		}
-
-		entry := OutgoingCallEntry{
-			CalleeName: calleeName,
-			FilePath:   filePath,
-			Line:       line,
-		}
-		if enclosingName != "" {
-			id, err := s.resolveEnclosingSymbolID(filePath, enclosingName, enclosingKind, enclosingScope, line)
-			if err != nil {
-				return nil, err
-			}
-			entry.EnclosingSymbolID = id
 		}
 		calls = append(calls, entry)
 	}
@@ -589,36 +770,54 @@ func (s *Store) InsertCallSite(rec CallSiteRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	fileClass := rec.FileClass
+	if fileClass == 0 {
+		fileClass = ClassifyFilePath(rec.FilePath)
+	}
 	_, err := s.db.Exec(`
-		INSERT INTO call_sites (callee_name, file_path, line, col, enclosing_name, enclosing_kind, enclosing_scope)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, rec.CalleeName, rec.FilePath, rec.Line, rec.Col, rec.EnclosingName, rec.EnclosingKind, rec.EnclosingScope)
+		INSERT INTO call_sites (callee_name, file_path, line, col, enclosing_name, enclosing_kind, enclosing_scope,
+			qualifier, enclosing_symbol_id, file_class)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, rec.CalleeName, rec.FilePath, rec.Line, rec.Col, rec.EnclosingName, rec.EnclosingKind, rec.EnclosingScope,
+		rec.Qualifier, rec.EnclosingSymbolID, fileClass)
 	if err != nil {
 		return fmt.Errorf("insert call site %q in %s:%d: %w", rec.CalleeName, rec.FilePath, rec.Line, err)
 	}
 	return nil
 }
 
-func (s *Store) resolveEnclosingSymbolID(filePath, name, kind, scope string, line int) (string, error) {
-	var rec SymbolRecord
-	err := s.db.QueryRow(`
-		SELECT name, file_path, kind, scope, start_line, end_line, ordinal, signature, doc_comment
+// LookupUniqueSymbolByName returns the symbol with the given name when exactly one exists.
+func (s *Store) LookupUniqueSymbolByName(name string) (SymbolRecord, bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return SymbolRecord{}, false, nil
+	}
+	rows, err := s.db.Query(`
+		SELECT `+symbolSelectCols+`
 		FROM symbols
-		WHERE file_path = ? AND name = ? AND kind = ? AND COALESCE(scope, '') = ?
-			AND start_line <= ? AND end_line >= ?
-		ORDER BY (end_line - start_line) ASC
-		LIMIT 1
-	`, filePath, name, kind, scope, line, line).Scan(
-		&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine,
-		&rec.Ordinal, &rec.Signature, &rec.DocComment,
-	)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
+		WHERE name = ?
+		ORDER BY file_path, start_line
+	`, name)
 	if err != nil {
-		return "", fmt.Errorf("resolve enclosing symbol id: %w", err)
+		return SymbolRecord{}, false, fmt.Errorf("lookup symbol by name: %w", err)
 	}
-	return FormatSymbolID(rec), nil
+	defer rows.Close()
+
+	var matches []SymbolRecord
+	for rows.Next() {
+		rec, err := scanSymbolRow(rows)
+		if err != nil {
+			return SymbolRecord{}, false, err
+		}
+		matches = append(matches, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return SymbolRecord{}, false, err
+	}
+	if len(matches) != 1 {
+		return SymbolRecord{}, false, nil
+	}
+	return matches[0], true, nil
 }
 
 // Search queries FTS5 and returns ranked hits joined with line-range metadata.
@@ -633,24 +832,32 @@ func (s *Store) SearchWithOptions(query string, limit int, opts SearchOptions) (
 		limit = 10
 	}
 
+	includeTests := opts.IncludeTests || IsTestDirectory(opts.Dir)
+
 	nameMatch, err := parseNameMatch(opts.NameMatch)
 	if err != nil {
 		return nil, err
 	}
 	if nameMatch != "" {
-		hits, err := s.searchByName(query, limit, nameMatch)
+		hits, err := s.searchByName(query, limit, nameMatch, includeTests)
 		if err != nil {
 			return nil, err
+		}
+		if !includeTests && len(hits) == 0 {
+			hits, err = s.searchByName(query, limit, nameMatch, true)
+			if err != nil {
+				return nil, err
+			}
 		}
 		annotateMatchedIn(query, hits)
 		return hits, nil
 	}
 
 	matchMode := normalizeMatchMode(opts.MatchMode)
-	ftsQuery := SanitizeFTSQuery(query, matchMode)
-	hits, err := s.searchFTS(ftsQuery, limit)
+	ftsQuery := BuildFTSQuery(query, matchMode)
+	hits, err := s.searchFTS(ftsQuery, limit, includeTests)
 	if err != nil || len(hits) == 0 {
-		fallback, fbErr := s.searchLikeFallback(query, limit, matchMode)
+		fallback, fbErr := s.searchLikeFallback(query, limit, matchMode, includeTests)
 		if fbErr != nil {
 			return nil, fbErr
 		}
@@ -658,6 +865,19 @@ func (s *Store) SearchWithOptions(query string, limit int, opts SearchOptions) (
 			return nil, err
 		}
 		hits = fallback
+	}
+	if !includeTests && len(hits) == 0 {
+		hits, err = s.searchFTS(ftsQuery, limit, true)
+		if err != nil || len(hits) == 0 {
+			fallback, fbErr := s.searchLikeFallback(query, limit, matchMode, true)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			if err != nil && len(fallback) == 0 {
+				return nil, err
+			}
+			hits = fallback
+		}
 	}
 	annotateMatchedIn(query, hits)
 	return hits, nil
@@ -683,10 +903,15 @@ func parseNameMatch(mode string) (string, error) {
 	}
 }
 
-func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit, error) {
+func (s *Store) searchByName(query string, limit int, mode string, includeTests bool) ([]SearchHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
+	}
+
+	classFilter := ""
+	if !includeTests {
+		classFilter = " AND file_class = 0"
 	}
 
 	var sql string
@@ -695,8 +920,8 @@ func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit,
 		sql = `
 			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
 			FROM symbols
-			WHERE name = ?
-			ORDER BY file_path, start_line
+			WHERE name = ?` + classFilter + `
+			ORDER BY file_class ASC, file_path, start_line
 			LIMIT ?
 		`
 		args = []any{query, limit}
@@ -705,8 +930,8 @@ func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit,
 		sql = `
 			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
 			FROM symbols
-			WHERE name LIKE ? ESCAPE '\'
-			ORDER BY file_path, start_line
+			WHERE name LIKE ? ESCAPE '\'` + classFilter + `
+			ORDER BY file_class ASC, file_path, start_line
 			LIMIT ?
 		`
 		args = []any{pattern, limit}
@@ -720,13 +945,19 @@ func (s *Store) searchByName(query string, limit int, mode string) ([]SearchHit,
 	return scanSearchHits(rows)
 }
 
-func (s *Store) searchFTS(ftsQuery string, limit int) ([]SearchHit, error) {
+func (s *Store) searchFTS(ftsQuery string, limit int, includeTests bool) ([]SearchHit, error) {
+	classFilter := ""
+	if !includeTests {
+		classFilter = " AND s.file_class = 0"
+	}
+	// bm25 weights: name, name_tokens, scope, signature, doc_comment, file_path, kind
 	rows, err := s.db.Query(`
 		SELECT s.file_path, s.name, s.kind, s.start_line, s.end_line, s.scope, s.ordinal, s.signature
 		FROM symbols_fts f
 		JOIN symbols s ON f.rowid = s.id
-		WHERE symbols_fts MATCH ?
-		ORDER BY rank
+		WHERE symbols_fts MATCH ?`+classFilter+`
+		ORDER BY (bm25(symbols_fts, 10.0, 5.0, 2.5, 1.5, 1.0, 1.5, 0.5) + (s.file_class * 2.5)) ASC,
+			s.file_path ASC, s.start_line ASC
 		LIMIT ?
 	`, ftsQuery, limit)
 	if err != nil {
@@ -736,19 +967,19 @@ func (s *Store) searchFTS(ftsQuery string, limit int) ([]SearchHit, error) {
 	return scanSearchHits(rows)
 }
 
-func (s *Store) searchLikeFallback(query string, limit int, matchMode string) ([]SearchHit, error) {
+func (s *Store) searchLikeFallback(query string, limit int, matchMode string, includeTests bool) ([]SearchHit, error) {
 	tokens := strings.Fields(strings.TrimSpace(query))
 	if len(tokens) == 0 {
 		return nil, nil
 	}
 
 	tokenClauses := make([]string, 0, len(tokens))
-	args := make([]any, 0, len(tokens)*5)
+	args := make([]any, 0, len(tokens)*6)
 	for _, tok := range tokens {
 		pattern := "%" + escapeLike(tok) + "%"
 		tokenClauses = append(tokenClauses,
-			"(name LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\' OR scope LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\' OR doc_comment LIKE ? ESCAPE '\\')")
-		args = append(args, pattern, pattern, pattern, pattern, pattern)
+			"(name LIKE ? ESCAPE '\\' OR name_tokens LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\' OR scope LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\' OR doc_comment LIKE ? ESCAPE '\\')")
+		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern)
 	}
 
 	joiner := " AND "
@@ -756,13 +987,18 @@ func (s *Store) searchLikeFallback(query string, limit int, matchMode string) ([
 		joiner = " OR "
 	}
 
+	classFilter := ""
+	if !includeTests {
+		classFilter = " AND file_class = 0"
+	}
+
 	sql := fmt.Sprintf(`
 		SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
 		FROM symbols
-		WHERE %s
-		ORDER BY file_path, start_line
+		WHERE (%s)%s
+		ORDER BY file_class ASC, file_path, start_line
 		LIMIT ?
-	`, strings.Join(tokenClauses, joiner))
+	`, strings.Join(tokenClauses, joiner), classFilter)
 	args = append(args, limit)
 
 	rows, err := s.db.Query(sql, args...)
@@ -1016,25 +1252,10 @@ func (s *Store) ListSymbolsByFile(filePath string) ([]SymbolRecord, error) {
 }
 
 // SanitizeFTSQuery wraps each whitespace-separated token in double quotes for FTS5 MATCH.
+// Compound identifiers also get a sub-token OR boost via BuildFTSQuery.
 // matchMode is "and" (implicit AND) or "or" (OR between tokens).
 func SanitizeFTSQuery(query string, matchMode string) string {
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return `""`
-	}
-
-	tokens := strings.Fields(query)
-	quoted := make([]string, 0, len(tokens))
-	for _, tok := range tokens {
-		tok = strings.ReplaceAll(tok, `"`, `""`)
-		quoted = append(quoted, `"`+tok+`"`)
-	}
-
-	sep := " "
-	if normalizeMatchMode(matchMode) == "or" {
-		sep = " OR "
-	}
-	return strings.Join(quoted, sep)
+	return BuildFTSQuery(query, matchMode)
 }
 
 func annotateMatchedIn(query string, hits []SearchHit) {

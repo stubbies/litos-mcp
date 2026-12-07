@@ -20,16 +20,17 @@ const (
 	readSymbolToolDescription   = "Read symbol_id or symbol_ids (max 10); optional include_callers/include_callees."
 	outlineToolDescription      = "List symbol_ids for one file_path."
 	reindexToolDescription      = "Full reindex after large changes."
-	findCallersToolDescription  = "Find callers by exact name or symbol_id; optional dir."
+	findCallersToolDescription  = "Find callers by exact name or symbol_id; optional dir/include_tests."
 	mapDirectoryToolDescription = "Definitions and outgoing calls under dir prefix."
 	checkFileToolDescription    = "Syntax-check Go/TS/JS/Python file_path (tree-sitter)."
 )
 
 type searchInput struct {
-	Query     string `json:"query" jsonschema:"Keywords, or symbol name with name_match."`
-	Limit     int    `json:"limit,omitempty" jsonschema:"Max hits (default 10)."`
-	MatchMode string `json:"match_mode,omitempty" jsonschema:"FTS and|or (default and)."`
-	NameMatch string `json:"name_match,omitempty" jsonschema:"exact|contains; omit for FTS."`
+	Query        string `json:"query" jsonschema:"Keywords, or symbol name with name_match."`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Max hits (default 10)."`
+	MatchMode    string `json:"match_mode,omitempty" jsonschema:"FTS and|or (default and)."`
+	NameMatch    string `json:"name_match,omitempty" jsonschema:"exact|contains; omit for FTS."`
+	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"Include test/mock/generated files."`
 }
 
 type readInput struct {
@@ -57,10 +58,11 @@ type reindexResult struct {
 }
 
 type findCallersInput struct {
-	Name     string `json:"name,omitempty" jsonschema:"Exact callee name."`
-	SymbolID string `json:"symbol_id,omitempty" jsonschema:"Or parse name from symbol_id."`
-	Dir      string `json:"dir,omitempty" jsonschema:"Optional dir prefix."`
-	Limit    int    `json:"limit,omitempty" jsonschema:"Max hits (default 20)."`
+	Name         string `json:"name,omitempty" jsonschema:"Exact callee name."`
+	SymbolID     string `json:"symbol_id,omitempty" jsonschema:"Or parse name from symbol_id."`
+	Dir          string `json:"dir,omitempty" jsonschema:"Optional dir prefix."`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Max hits (default 20)."`
+	IncludeTests bool   `json:"include_tests,omitempty" jsonschema:"Include test/mock/generated callers."`
 }
 
 type mapDirectoryInput struct {
@@ -120,10 +122,11 @@ func registerTools(server *mcpsdk.Server, env *toolEnv) {
 
 func (e *toolEnv) handleSearch(ctx context.Context, _ *mcpsdk.CallToolRequest, in searchInput) (*mcpsdk.CallToolResult, any, error) {
 	hits, err := query.Search(ctx, e.store, e.coordinator, query.SearchOpts{
-		Query:     in.Query,
-		Limit:     in.Limit,
-		MatchMode: in.MatchMode,
-		NameMatch: in.NameMatch,
+		Query:        in.Query,
+		Limit:        in.Limit,
+		MatchMode:    in.MatchMode,
+		NameMatch:    in.NameMatch,
+		IncludeTests: in.IncludeTests,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -173,10 +176,11 @@ func (e *toolEnv) handleRead(_ context.Context, _ *mcpsdk.CallToolRequest, in re
 
 func (e *toolEnv) handleFindCallers(ctx context.Context, _ *mcpsdk.CallToolRequest, in findCallersInput) (*mcpsdk.CallToolResult, any, error) {
 	result, err := query.FindCallers(ctx, e.store, e.coordinator, query.FindCallersOpts{
-		Name:     in.Name,
-		SymbolID: in.SymbolID,
-		Dir:      in.Dir,
-		Limit:    in.Limit,
+		Name:         in.Name,
+		SymbolID:     in.SymbolID,
+		Dir:          in.Dir,
+		Limit:        in.Limit,
+		IncludeTests: in.IncludeTests,
 	})
 	if err != nil {
 		if errors.Is(err, query.ErrNoCallers) {

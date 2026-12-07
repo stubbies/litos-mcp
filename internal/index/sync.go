@@ -108,11 +108,16 @@ func SyncPaths(ctx context.Context, repoRoot string, st *store.Store, ext Extrac
 	if err != nil {
 		return fmt.Errorf("extract call sites: %w", err)
 	}
+	imports, err := ExtractImports(ctx, repoRoot, paths)
+	if err != nil {
+		return fmt.Errorf("extract imports: %w", err)
+	}
 	byFile := groupSymbolsByFile(extracted)
 	callsByFile := groupCallSitesByFile(calls)
+	importsByFile := groupImportsByFile(imports)
 	for _, path := range paths {
 		meta := metaByPath[path]
-		if err := st.UpsertFile(meta, byFile[path], callsByFile[path]); err != nil {
+		if err := st.UpsertFile(meta, byFile[path], callsByFile[path], importsByFile[path]); err != nil {
 			return fmt.Errorf("upsert %s: %w", path, err)
 		}
 	}

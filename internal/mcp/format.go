@@ -65,7 +65,11 @@ func FormatCallers(calleeName string, hits []store.CallerHit) string {
 		if enclosing == "" {
 			enclosing = h.EnclosingSymbol
 		}
-		fmt.Fprintf(&b, "%s:%d:%d <- %s [%s]\n", h.FilePath, h.Line, h.Col, enclosing, h.CalleeName)
+		callee := h.CalleeName
+		if h.Qualifier != "" {
+			callee = h.Qualifier + "." + h.CalleeName
+		}
+		fmt.Fprintf(&b, "%s:%d:%d <- %s [%s]\n", h.FilePath, h.Line, h.Col, enclosing, callee)
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }

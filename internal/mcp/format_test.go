@@ -54,6 +54,7 @@ func TestFormatCallers_Compact(t *testing.T) {
 	hits := []store.CallerHit{
 		{
 			CalleeName:        "ProcessPayment",
+			Qualifier:         "billing",
 			FilePath:          "src/handlers/payment.go",
 			Line:              27,
 			Col:               25,
@@ -64,7 +65,7 @@ func TestFormatCallers_Compact(t *testing.T) {
 	if !strings.Contains(got, "callers of ProcessPayment (1):") {
 		t.Fatalf("missing header: %s", got)
 	}
-	want := "src/handlers/payment.go:27:25 <- src/handlers/payment.go#function#PaymentHandler.HandleCharge [ProcessPayment]"
+	want := "src/handlers/payment.go:27:25 <- src/handlers/payment.go#function#PaymentHandler.HandleCharge [billing.ProcessPayment]"
 	if !strings.Contains(got, want) {
 		t.Fatalf("missing caller line %q\n%s", want, got)
 	}

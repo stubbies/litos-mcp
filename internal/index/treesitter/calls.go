@@ -106,59 +106,80 @@ func collectCallSites(node *sitter.Node, source []byte, lang langKind, relPath s
 }
 
 func appendCallSite(out *[]store.CallSiteRecord, fn *sitter.Node, source []byte, relPath string, lang langKind) {
-	name, startByte, ok := calleeNameAt(fn, source, lang)
+	name, qualifier, startByte, ok := calleeNameAndQualifier(fn, source, lang)
 	if !ok || name == "" {
 		return
 	}
 	line, _ := linesForRange(source, startByte, startByte+1)
 	*out = append(*out, store.CallSiteRecord{
 		CalleeName: name,
+		Qualifier:  qualifier,
 		FilePath:   relPath,
 		Line:       line,
 		Col:        columnForByte(source, startByte),
 	})
 }
 
-func calleeNameAt(node *sitter.Node, source []byte, lang langKind) (name string, startByte int, ok bool) {
+func calleeNameAndQualifier(node *sitter.Node, source []byte, lang langKind) (name, qualifier string, startByte int, ok bool) {
 	if node == nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
 
 	switch node.Type() {
 	case "identifier":
-		return node.Content(source), int(node.StartByte()), true
+		return node.Content(source), "", int(node.StartByte()), true
 	case "selector_expression":
 		if lang == langGo {
-			if field := node.ChildByFieldName("field"); field != nil {
-				return field.Content(source), int(field.StartByte()), true
+			field := node.ChildByFieldName("field")
+			operand := node.ChildByFieldName("operand")
+			if field == nil {
+				return "", "", 0, false
 			}
+			qual := ""
+			if operand != nil && operand.Type() == "identifier" {
+				qual = operand.Content(source)
+			}
+			return field.Content(source), qual, int(field.StartByte()), true
 		}
 	case "member_expression":
 		if lang == langTS {
-			if prop := node.ChildByFieldName("property"); prop != nil && prop.Type() == "property_identifier" {
-				return prop.Content(source), int(prop.StartByte()), true
+			prop := node.ChildByFieldName("property")
+			obj := node.ChildByFieldName("object")
+			if prop == nil || prop.Type() != "property_identifier" {
+				return "", "", 0, false
 			}
+			qual := ""
+			if obj != nil && obj.Type() == "identifier" {
+				qual = obj.Content(source)
+			}
+			return prop.Content(source), qual, int(prop.StartByte()), true
 		}
 	case "attribute":
 		if lang == langPy {
-			if attr := node.ChildByFieldName("attribute"); attr != nil {
-				return attr.Content(source), int(attr.StartByte()), true
+			attr := node.ChildByFieldName("attribute")
+			obj := node.ChildByFieldName("object")
+			if attr == nil {
+				return "", "", 0, false
 			}
+			qual := ""
+			if obj != nil && obj.Type() == "identifier" {
+				qual = obj.Content(source)
+			}
+			return attr.Content(source), qual, int(attr.StartByte()), true
 		}
 	case "parenthesized_expression":
 		for i := 0; i < int(node.NamedChildCount()); i++ {
-			if name, startByte, ok = calleeNameAt(node.NamedChild(i), source, lang); ok {
-				return name, startByte, true
+			if name, qualifier, startByte, ok = calleeNameAndQualifier(node.NamedChild(i), source, lang); ok {
+				return name, qualifier, startByte, true
 			}
 		}
 	case "subscript_expression":
-		// obj[key]() — use the object expression's callee name when present.
 		if obj := node.ChildByFieldName("object"); obj != nil {
-			return calleeNameAt(obj, source, lang)
+			return calleeNameAndQualifier(obj, source, lang)
 		}
 	}
 
-	return "", 0, false
+	return "", "", 0, false
 }
 
 func columnForByte(source []byte, byteOffset int) int {

@@ -28,6 +28,8 @@ type SymbolRecord struct {
 	Ordinal    int // 1-based disambiguator within (file_path, kind, scope, name)
 	Signature  string
 	DocComment string
+	NameTokens string // space-separated sub-tokens; computed at upsert when empty
+	FileClass  int    // FileClassProd / FileClassTest / FileClassGenerated
 }
 
 // FormatSymbolID returns a line-independent identifier derived from indexed symbol fields.
@@ -226,6 +228,10 @@ type SearchOptions struct {
 	// NameMatch selects symbol name lookup instead of FTS when set to "exact" or "contains".
 	// When set, Query is treated as a symbol name (case-sensitive for exact).
 	NameMatch string
+	// IncludeTests includes test/mock/generated files (file_class != prod). Default false.
+	IncludeTests bool
+	// Dir, when set to a test/mock directory, auto-enables IncludeTests.
+	Dir string
 }
 
 // FileMeta tracks indexed file identity for incremental reindexing.
@@ -237,13 +243,33 @@ type FileMeta struct {
 
 // CallSiteRecord is a callee invocation extracted from a source file.
 type CallSiteRecord struct {
-	CalleeName     string
-	FilePath       string
-	Line           int
-	Col            int
-	EnclosingName  string
-	EnclosingKind  string
-	EnclosingScope string
+	CalleeName         string
+	FilePath           string
+	Line               int
+	Col                int
+	Qualifier          string // e.g. "billing" in billing.ProcessPayment()
+	EnclosingName      string
+	EnclosingKind      string
+	EnclosingScope     string
+	EnclosingSymbolID  string // computed at index time
+	FileClass          int
+}
+
+// FileImport is a per-file import binding used for caller disambiguation.
+type FileImport struct {
+	FilePath   string
+	LocalName  string // package/module alias as used in source
+	ImportPath string // import path or module specifier
+}
+
+// FindCallersOptions configures FindCallersWithOptions.
+type FindCallersOptions struct {
+	Name         string
+	Dir          string
+	Limit        int
+	IncludeTests bool
+	// Target, when set, enables qualifier/import confidence scoring.
+	Target *SymbolRecord
 }
 
 // DirectoryMap is a directory-level architecture sketch: definitions and outgoing calls.
@@ -269,15 +295,27 @@ type CallerHit struct {
 	FilePath          string `json:"file_path"`
 	Line              int    `json:"line"`
 	Col               int    `json:"col"`
+	Qualifier         string `json:"qualifier,omitempty"`
 	EnclosingSymbol   string `json:"enclosing_symbol"`
 	EnclosingKind     string `json:"enclosing_kind"`
 	EnclosingScope    string `json:"enclosing_scope"`
 	EnclosingSymbolID string `json:"enclosing_symbol_id,omitempty"`
+	Confidence        int    `json:"confidence,omitempty"`
+	FileClass         int    `json:"file_class,omitempty"`
 }
 
 // ResolveEnclosingSymbol returns the innermost indexed symbol enclosing line.
 // On overlap, the symbol with the smallest line span wins.
 func ResolveEnclosingSymbol(symbols []SymbolRecord, line int) (name, kind, scope string) {
+	best := ResolveEnclosingSymbolRecord(symbols, line)
+	if best == nil {
+		return "", "", ""
+	}
+	return best.Name, best.Kind, best.Scope
+}
+
+// ResolveEnclosingSymbolRecord returns the innermost indexed symbol enclosing line.
+func ResolveEnclosingSymbolRecord(symbols []SymbolRecord, line int) *SymbolRecord {
 	var best *SymbolRecord
 	bestSpan := -1
 	for i := range symbols {
@@ -290,8 +328,5 @@ func ResolveEnclosingSymbol(symbols []SymbolRecord, line int) (name, kind, scope
 			}
 		}
 	}
-	if best == nil {
-		return "", "", ""
-	}
-	return best.Name, best.Kind, best.Scope
+	return best
 }

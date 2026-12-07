@@ -39,15 +39,15 @@ func (h *PaymentHandler) HandleCharge() {
 	}
 
 	var processPayment *struct {
-		line int
-		col  int
+		line, col int
+		qualifier string
 	}
 	for _, call := range calls {
 		if call.CalleeName == "ProcessPayment" {
 			processPayment = &struct {
-				line int
-				col  int
-			}{call.Line, call.Col}
+				line, col int
+				qualifier string
+			}{call.Line, call.Col, call.Qualifier}
 		}
 	}
 	if processPayment == nil {
@@ -58,6 +58,9 @@ func (h *PaymentHandler) HandleCharge() {
 	}
 	if processPayment.col <= 0 {
 		t.Fatalf("ProcessPayment col = %d, want positive", processPayment.col)
+	}
+	if processPayment.qualifier != "billing" {
+		t.Fatalf("ProcessPayment qualifier = %q, want billing", processPayment.qualifier)
 	}
 }
 

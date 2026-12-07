@@ -14,10 +14,12 @@ import (
 
 // SearchOpts configures a symbol index search.
 type SearchOpts struct {
-	Query     string
-	Limit     int
-	MatchMode string
-	NameMatch string
+	Query        string
+	Limit        int
+	MatchMode    string
+	NameMatch    string
+	IncludeTests bool
+	Dir          string
 }
 
 // Search runs an FTS or name-match search against the symbol index.
@@ -36,8 +38,10 @@ func Search(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, 
 	}
 
 	hits, err := st.SearchWithOptions(opts.Query, limit, store.SearchOptions{
-		MatchMode: opts.MatchMode,
-		NameMatch: opts.NameMatch,
+		MatchMode:    opts.MatchMode,
+		NameMatch:    opts.NameMatch,
+		IncludeTests: opts.IncludeTests,
+		Dir:          opts.Dir,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search index: %w", err)
@@ -185,7 +189,12 @@ func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 		slice.Source = text
 
 		if opts.IncludeCallers {
-			hits, err := st.FindCallers(sym.Name, "", callerLimit)
+			symCopy := sym
+			hits, err := st.FindCallersWithOptions(store.FindCallersOptions{
+				Name:   sym.Name,
+				Limit:  callerLimit,
+				Target: &symCopy,
+			})
 			if err != nil {
 				slice.Error = fmt.Sprintf("find callers: %v", err)
 				out = append(out, slice)
@@ -229,10 +238,11 @@ func ReadSymbols(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 
 // FindCallersOpts configures a callee caller lookup.
 type FindCallersOpts struct {
-	Name     string
-	SymbolID string
-	Dir      string
-	Limit    int
+	Name         string
+	SymbolID     string
+	Dir          string
+	Limit        int
+	IncludeTests bool
 }
 
 // FindCallersResult holds caller hits for a resolved callee name.
@@ -247,12 +257,23 @@ var ErrNoCallers = errors.New("no callers found")
 // FindCallers returns indexed call sites for a callee by exact name.
 func FindCallers(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, opts FindCallersOpts) (FindCallersResult, error) {
 	name := strings.TrimSpace(opts.Name)
-	if name == "" && opts.SymbolID != "" {
-		rec, err := store.ParseSymbolID(opts.SymbolID)
-		if err != nil {
-			return FindCallersResult{}, err
+	var target *store.SymbolRecord
+
+	if opts.SymbolID != "" {
+		rec, err := st.GetSymbolByID(opts.SymbolID)
+		if err == nil {
+			target = &rec
+			if name == "" {
+				name = rec.Name
+			}
+		} else if name == "" {
+			parsed, perr := store.ParseSymbolID(opts.SymbolID)
+			if perr != nil {
+				return FindCallersResult{}, perr
+			}
+			name = parsed.Name
+			target = &parsed
 		}
-		name = rec.Name
 	}
 	if name == "" {
 		return FindCallersResult{}, fmt.Errorf("name or symbol_id is required")
@@ -267,7 +288,21 @@ func FindCallers(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 		limit = 20
 	}
 
-	hits, err := st.FindCallers(name, opts.Dir, limit)
+	if target == nil {
+		if rec, ok, err := st.LookupUniqueSymbolByName(name); err != nil {
+			return FindCallersResult{}, err
+		} else if ok {
+			target = &rec
+		}
+	}
+
+	hits, err := st.FindCallersWithOptions(store.FindCallersOptions{
+		Name:         name,
+		Dir:          opts.Dir,
+		Limit:        limit,
+		IncludeTests: opts.IncludeTests,
+		Target:       target,
+	})
 	if err != nil {
 		return FindCallersResult{}, fmt.Errorf("find callers: %w", err)
 	}

@@ -155,7 +155,7 @@ func TestFTS5_InsertAndSearch(t *testing.T) {
 		{Name: "ProcessPayment", Kind: "function", Scope: "BillingService", StartLine: 45, EndLine: 75},
 		{Name: "RefundPayment", Kind: "function", Scope: "BillingService", StartLine: 80, EndLine: 95},
 	}
-	if err := st.UpsertFile(meta, symbols, nil); err != nil {
+	if err := st.UpsertFile(meta, symbols, nil, nil); err != nil {
 		t.Fatalf("UpsertFile: %v", err)
 	}
 
@@ -187,7 +187,7 @@ func TestFTS5_TriggersSyncOnUpdateAndDelete(t *testing.T) {
 	meta := store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 10}
 	if err := st.UpsertFile(meta, []store.SymbolRecord{
 		{Name: "Alpha", Kind: "function", StartLine: 1, EndLine: 5},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -199,7 +199,7 @@ func TestFTS5_TriggersSyncOnUpdateAndDelete(t *testing.T) {
 	// Re-upsert with renamed symbol to exercise UPDATE trigger path via delete+insert.
 	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 2, Size: 10}, []store.SymbolRecord{
 		{Name: "Beta", Kind: "function", StartLine: 1, EndLine: 5},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -238,7 +238,7 @@ func TestUpsertFile_PerFileAtomicity(t *testing.T) {
 	if err := st.UpsertFile(store.FileMeta{Path: "x.go", MtimeNs: 100, Size: 50}, []store.SymbolRecord{
 		{Name: "Foo", Kind: "function", StartLine: 1, EndLine: 3},
 		{Name: "Bar", Kind: "type", StartLine: 10, EndLine: 20},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -250,7 +250,7 @@ func TestUpsertFile_PerFileAtomicity(t *testing.T) {
 	// Replace symbols entirely in one upsert.
 	if err := st.UpsertFile(store.FileMeta{Path: "x.go", MtimeNs: 200, Size: 60}, []store.SymbolRecord{
 		{Name: "Baz", Kind: "function", StartLine: 5, EndLine: 8},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -283,7 +283,7 @@ func TestUpsertFile_CallSitesReplaceAndEnclosing(t *testing.T) {
 		{CalleeName: "ProcessPayment", FilePath: "svc.go", Line: 10, Col: 8},
 	}
 
-	if err := st.UpsertFile(store.FileMeta{Path: "svc.go", MtimeNs: 1, Size: 10}, symbols, calls); err != nil {
+	if err := st.UpsertFile(store.FileMeta{Path: "svc.go", MtimeNs: 1, Size: 10}, symbols, calls, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -305,7 +305,7 @@ func TestUpsertFile_CallSitesReplaceAndEnclosing(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "svc.go", MtimeNs: 2, Size: 12}, symbols, []store.CallSiteRecord{
 		{CalleeName: "RefundPayment", FilePath: "svc.go", Line: 12, Col: 4},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -335,7 +335,7 @@ func TestRemoveFile_DeletesCallSites(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "drop.go", MtimeNs: 1, Size: 1}, nil, []store.CallSiteRecord{
 		{CalleeName: "Dropped", FilePath: "drop.go", Line: 1, Col: 1},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -364,7 +364,7 @@ func TestIncremental_IsStale(t *testing.T) {
 		t.Fatal("unindexed file should be stale")
 	}
 
-	if err := st.UpsertFile(store.FileMeta{Path: "main.go", MtimeNs: 1000, Size: 42}, nil, nil); err != nil {
+	if err := st.UpsertFile(store.FileMeta{Path: "main.go", MtimeNs: 1000, Size: 42}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -393,7 +393,7 @@ func TestSearch_MultiToken(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "auth/jwt.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "VerifyToken", Kind: "function", Scope: "jwt verification", StartLine: 10, EndLine: 30},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -419,7 +419,7 @@ func TestSearch_LimitRespected(t *testing.T) {
 			Name: "HelperFunc", Kind: "function", StartLine: i + 1, EndLine: i + 2,
 		})
 	}
-	if err := st.UpsertFile(store.FileMeta{Path: "helpers.go", MtimeNs: 1, Size: 1}, symbols, nil); err != nil {
+	if err := st.UpsertFile(store.FileMeta{Path: "helpers.go", MtimeNs: 1, Size: 1}, symbols, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -441,7 +441,7 @@ func TestSearch_LikeFallback(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "weird.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "FuncWith*Star", Kind: "function", StartLine: 1, EndLine: 2},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -463,7 +463,7 @@ func TestSearch_EmptyScopeUsesCOALESCE(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "plain.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "NoScopeFn", Kind: "function", Scope: "", StartLine: 1, EndLine: 1},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -497,7 +497,7 @@ func TestWAL_ConcurrentReadDuringWrite(t *testing.T) {
 			syms := []store.SymbolRecord{
 				{Name: "Worker", Kind: "function", StartLine: 1, EndLine: 2},
 			}
-			if err := st.UpsertFile(meta, syms, nil); err != nil {
+			if err := st.UpsertFile(meta, syms, nil, nil); err != nil {
 				errCh <- err
 				return
 			}
@@ -534,10 +534,10 @@ func TestListFilesAndRemoveFile(t *testing.T) {
 	}
 	defer st.Close()
 
-	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, nil, nil); err != nil {
+	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertFile(store.FileMeta{Path: "b.go", MtimeNs: 2, Size: 2}, nil, nil); err != nil {
+	if err := st.UpsertFile(store.FileMeta{Path: "b.go", MtimeNs: 2, Size: 2}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -566,12 +566,113 @@ func TestSanitizeFTSQuery(t *testing.T) {
 		{"  foo  ", "and", `"foo"`},
 		{"jwt verification", "and", `"jwt" "verification"`},
 		{"jwt verification", "or", `"jwt" OR "verification"`},
+		{"ProcessPayment", "and", `("ProcessPayment" OR ("process" "payment"))`},
 	}
 	for _, tc := range tests {
 		got := store.SanitizeFTSQuery(tc.in, tc.mode)
 		if got != tc.want {
 			t.Errorf("SanitizeFTSQuery(%q, %q) = %q, want %q", tc.in, tc.mode, got, tc.want)
 		}
+	}
+}
+
+func TestSearch_SubTokenFTSAndFileClassRanking(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "src/billing/middleware.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "ProcessPaymentMiddleware", Kind: "function", StartLine: 10, EndLine: 20},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "src/billing/middleware_test.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "ProcessPaymentMiddleware", Kind: "function", StartLine: 5, EndLine: 8},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "api/v1/billing.pb.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "ProcessPaymentMiddleware", Kind: "function", StartLine: 1, EndLine: 2},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchWithOptions("payment middleware", 10, store.SearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("prod-only search hits = %d, want 1; got %+v", len(hits), hits)
+	}
+	if hits[0].FilePath != "src/billing/middleware.go" {
+		t.Fatalf("top hit = %s, want src/billing/middleware.go", hits[0].FilePath)
+	}
+
+	hits, err = st.SearchWithOptions("payment middleware", 10, store.SearchOptions{IncludeTests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) < 2 {
+		t.Fatalf("include_tests hits = %d, want >=2", len(hits))
+	}
+	if hits[0].FilePath != "src/billing/middleware.go" {
+		t.Fatalf("with tests, top hit = %s, want prod file first", hits[0].FilePath)
+	}
+}
+
+func TestFindCallers_QualifierRanking(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	target := store.SymbolRecord{
+		Name: "ProcessPayment", Kind: "function", FilePath: "src/billing/billing.go",
+		StartLine: 56, EndLine: 82,
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: target.FilePath, MtimeNs: 1, Size: 1}, []store.SymbolRecord{target}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "src/handlers/payment.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "HandleCharge", Kind: "function", Scope: "PaymentHandler", StartLine: 21, EndLine: 33},
+	}, []store.CallSiteRecord{
+		{CalleeName: "ProcessPayment", Qualifier: "billing", FilePath: "src/handlers/payment.go", Line: 27, Col: 25},
+	}, []store.FileImport{
+		{LocalName: "billing", ImportPath: "example.com/app/src/billing"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "internal/mocks/billing.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "Fake", Kind: "function", StartLine: 1, EndLine: 10},
+	}, []store.CallSiteRecord{
+		{CalleeName: "ProcessPayment", Qualifier: "mock", FilePath: "internal/mocks/billing.go", Line: 5, Col: 2},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.FindCallersWithOptions(store.FindCallersOptions{
+		Name:         "ProcessPayment",
+		Limit:        10,
+		IncludeTests: true,
+		Target:       &target,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) < 2 {
+		t.Fatalf("hits = %d, want >=2; got %+v", len(hits), hits)
+	}
+	if hits[0].FilePath != "src/handlers/payment.go" {
+		t.Fatalf("top caller = %s, want src/handlers/payment.go (billing qualifier)", hits[0].FilePath)
+	}
+	if hits[0].Confidence < hits[1].Confidence {
+		t.Fatalf("expected billing caller confidence >= mock; got %d < %d", hits[0].Confidence, hits[1].Confidence)
+	}
+	if hits[0].EnclosingSymbolID == "" {
+		t.Fatal("expected enclosing_symbol_id stored at index time")
 	}
 }
 
@@ -584,12 +685,12 @@ func TestSearch_MatchModeOR(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "AlphaFunc", Kind: "function", StartLine: 1, EndLine: 5},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.UpsertFile(store.FileMeta{Path: "b.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "BetaFunc", Kind: "function", StartLine: 1, EndLine: 5},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -621,7 +722,7 @@ func TestSearch_EmptyResultFallback(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "src/billing.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "ProcessPayment", Kind: "function", StartLine: 10, EndLine: 20},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -650,7 +751,7 @@ func TestSearch_MatchedInPath(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "internal/auth/jwt.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "Verify", Kind: "function", StartLine: 5, EndLine: 15},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -675,7 +776,7 @@ func TestSearch_MatchedInKind(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "models.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "User", Kind: "interface", Scope: "models", StartLine: 1, EndLine: 10},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -811,7 +912,7 @@ func TestGetSymbolByID_LegacyLineFallback(t *testing.T) {
 	symbols := []store.SymbolRecord{
 		{Name: "ProcessPayment", Kind: "function", StartLine: 80, EndLine: 100},
 	}
-	if err := st.UpsertFile(meta, symbols, nil); err != nil {
+	if err := st.UpsertFile(meta, symbols, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -844,7 +945,7 @@ func TestGetSymbolByID_DuplicateInitOrdinal(t *testing.T) {
 	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "init", Kind: "function", StartLine: 10, EndLine: 12},
 		{Name: "init", Kind: "function", StartLine: 20, EndLine: 22},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -883,7 +984,7 @@ func TestUpsertFile_ByteColumnsRoundTrip(t *testing.T) {
 			StartLine: 80, EndLine: 95,
 		},
 	}
-	if err := st.UpsertFile(meta, symbols, nil); err != nil {
+	if err := st.UpsertFile(meta, symbols, nil, nil); err != nil {
 		t.Fatalf("UpsertFile: %v", err)
 	}
 
@@ -926,7 +1027,7 @@ func TestGetSymbolByID(t *testing.T) {
 	symbols := []store.SymbolRecord{
 		{Name: "ProcessPayment", Kind: "function", Scope: "BillingService", StartLine: 45, EndLine: 75},
 	}
-	if err := st.UpsertFile(meta, symbols, nil); err != nil {
+	if err := st.UpsertFile(meta, symbols, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -966,7 +1067,7 @@ func TestListSymbolsByFile(t *testing.T) {
 	if err := st.UpsertFile(store.FileMeta{Path: "x.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "Beta", Kind: "function", StartLine: 20, EndLine: 25},
 		{Name: "Alpha", Kind: "type", StartLine: 5, EndLine: 10},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1000,12 +1101,12 @@ func TestSearch_NameMatchExact(t *testing.T) {
 	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "ProcessPayment", Kind: "function", StartLine: 10, EndLine: 20},
 		{Name: "ProcessPaymentHelper", Kind: "function", StartLine: 25, EndLine: 30},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.UpsertFile(store.FileMeta{Path: "b.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "processpayment", Kind: "function", StartLine: 5, EndLine: 8},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1037,7 +1138,7 @@ func TestSearch_NameMatchExactCaseSensitive(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "a.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "processpayment", Kind: "function", StartLine: 1, EndLine: 2},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1061,7 +1162,7 @@ func TestSearch_NameMatchContains(t *testing.T) {
 		{Name: "ProcessPayment", Kind: "function", StartLine: 10, EndLine: 20},
 		{Name: "ProcessPaymentHelper", Kind: "function", StartLine: 25, EndLine: 30},
 		{Name: "Refund", Kind: "function", StartLine: 40, EndLine: 45},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1091,7 +1192,7 @@ func TestSearch_NameMatchContainsSpecialChars(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "weird.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "FuncWith*Star", Kind: "function", StartLine: 1, EndLine: 2},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1113,7 +1214,7 @@ func TestSearch_NameMatchRoundTrip(t *testing.T) {
 
 	if err := st.UpsertFile(store.FileMeta{Path: "src/billing.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
 		{Name: "ProcessPayment", Kind: "function", Scope: "BillingService", StartLine: 45, EndLine: 75},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1191,7 +1292,7 @@ func TestFindCallers_ProcessPayment(t *testing.T) {
 	if err := st.UpsertFile(store.FileMeta{Path: paymentPath, MtimeNs: 1, Size: 100}, []store.SymbolRecord{
 		{Name: "PaymentHandler", Kind: "type", StartLine: 11, EndLine: 52},
 		{Name: "HandleCharge", Kind: "function", Scope: "PaymentHandler", StartLine: 21, EndLine: 33},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 

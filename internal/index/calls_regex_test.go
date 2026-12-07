@@ -37,15 +37,15 @@ func (h *PaymentHandler) HandleCharge() {
 	}
 
 	var processPayment *struct {
-		line int
-		col  int
+		line, col int
+		qualifier string
 	}
 	for _, call := range calls {
 		if call.CalleeName == "ProcessPayment" {
 			processPayment = &struct {
-				line int
-				col  int
-			}{call.Line, call.Col}
+				line, col int
+				qualifier string
+			}{call.Line, call.Col, call.Qualifier}
 		}
 	}
 	if processPayment == nil {
@@ -56,6 +56,48 @@ func (h *PaymentHandler) HandleCharge() {
 	}
 	if processPayment.col <= 0 {
 		t.Fatalf("ProcessPayment col = %d, want positive", processPayment.col)
+	}
+	if processPayment.qualifier != "billing" {
+		t.Fatalf("ProcessPayment qualifier = %q, want billing", processPayment.qualifier)
+	}
+}
+
+func TestExtractCallSitesRegex_skipsDeclarationsAndControlFlow(t *testing.T) {
+	root := t.TempDir()
+	rel := "billing.go"
+	content := `package billing
+
+func ProcessPayment() {
+	if err != nil {
+		return
+	}
+	for i := 0; i < 3; i++ {
+		helper()
+	}
+}
+`
+	abs := filepath.Join(root, rel)
+	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	calls, err := extractCallSitesRegex(context.Background(), root, []string{rel})
+	if err != nil {
+		t.Fatalf("extractCallSitesRegex: %v", err)
+	}
+	for _, call := range calls {
+		if call.CalleeName == "ProcessPayment" || call.CalleeName == "if" || call.CalleeName == "for" {
+			t.Fatalf("unexpected call site %+v", call)
+		}
+	}
+	foundHelper := false
+	for _, call := range calls {
+		if call.CalleeName == "helper" {
+			foundHelper = true
+		}
+	}
+	if !foundHelper {
+		t.Fatalf("missing helper call; got %+v", calls)
 	}
 }
 
@@ -88,7 +130,10 @@ func TestExtractCallSitesRegex_multipleCallsPerLine(t *testing.T) {
 	for _, call := range calls {
 		names[call.CalleeName] = true
 	}
-	for _, want := range []string{"main", "foo", "bar"} {
+	if names["main"] {
+		t.Fatalf("declaration main should not be indexed as a call; got %+v", calls)
+	}
+	for _, want := range []string{"foo", "bar"} {
 		if !names[want] {
 			t.Fatalf("missing callee %q; got %+v", want, calls)
 		}

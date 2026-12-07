@@ -25,6 +25,7 @@ func runSearch(args []string) error {
 	limit := fs.Int("limit", 0, "maximum results (default 10)")
 	matchMode := fs.String("match-mode", "", "multi-token FTS match mode: and or or")
 	nameMatch := fs.String("name-match", "", "symbol name lookup: exact or contains")
+	includeTests := fs.Bool("include-tests", false, "include test/mock/generated files")
 	jsonOut := fs.Bool("json", false, "emit JSON to stdout")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -37,10 +38,11 @@ func runSearch(args []string) error {
 	defer env.close()
 
 	hits, err := query.Search(context.Background(), env.store, env.coordinator, query.SearchOpts{
-		Query:     queryArg,
-		Limit:     *limit,
-		MatchMode: *matchMode,
-		NameMatch: *nameMatch,
+		Query:        queryArg,
+		Limit:        *limit,
+		MatchMode:    *matchMode,
+		NameMatch:    *nameMatch,
+		IncludeTests: *includeTests,
 	})
 	if err != nil {
 		return err
@@ -197,6 +199,7 @@ func runFindCallers(args []string) error {
 	dir := fs.String("dir", "", "repo-relative directory prefix filter")
 	limit := fs.Int("limit", 0, "maximum caller hits (default 20)")
 	symbolID := fs.String("symbol-id", "", "parse callee name from symbol_id when name is omitted")
+	includeTests := fs.Bool("include-tests", false, "include test/mock/generated callers")
 	jsonOut := fs.Bool("json", false, "emit JSON to stdout")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -212,10 +215,11 @@ func runFindCallers(args []string) error {
 	defer env.close()
 
 	result, err := query.FindCallers(context.Background(), env.store, env.coordinator, query.FindCallersOpts{
-		Name:     name,
-		SymbolID: *symbolID,
-		Dir:      *dir,
-		Limit:    *limit,
+		Name:         name,
+		SymbolID:     *symbolID,
+		Dir:          *dir,
+		Limit:        *limit,
+		IncludeTests: *includeTests,
 	})
 	if err != nil {
 		if errors.Is(err, query.ErrNoCallers) {

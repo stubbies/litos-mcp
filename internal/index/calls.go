@@ -15,3 +15,12 @@ func ExtractCallSites(ctx context.Context, repoRoot string, paths []string) ([]s
 	}
 	return extractCallSitesRegex(ctx, repoRoot, paths)
 }
+
+// ExtractImports extracts per-file import bindings using tree-sitter when compiled
+// in, otherwise regex heuristics for supported extensions.
+func ExtractImports(ctx context.Context, repoRoot string, paths []string) ([]store.FileImport, error) {
+	if treesitter.ImportsEnabled() {
+		return treesitter.ExtractImports(repoRoot, paths)
+	}
+	return extractImportsRegex(ctx, repoRoot, paths)
+}
