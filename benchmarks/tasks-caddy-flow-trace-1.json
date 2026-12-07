@@ -1,0 +1,29 @@
+{
+  "repo": {
+    "name": "caddy",
+    "url": "https://github.com/caddyserver/caddy.git",
+    "approx_loc": 122475,
+    "release_tag": "v2.11.9",
+    "release_sha": "0d98caea58f794f88e709b1bef2880996a471bca"
+  },
+  "models": {
+    "claude": "",
+    "cursor": "composer-2.5",
+    "agy": ""
+  },
+  "tasks": [
+    {
+      "id": "caddy-flow-trace-1",
+      "kind": "flow_trace",
+      "base_commit": "0d98caea58f794f88e709b1bef2880996a471bca",
+      "prompt": "Trace the subsystem flow (read-only) for active health failure handling in Caddy's reverse proxy: starting from an active health check failure, how upstream availability state is updated, and how that state influences load balancer host selection. List the key structs, methods, and files involved. Do not modify files.",
+      "verification": {
+        "ground_truth": "ground_truth/flow_trace_1.json"
+      },
+      "provenance": {
+        "release_tag": "v2.11.9",
+        "subsystem": "modules/caddyhttp/reverseproxy"
+      }
+    }
+  ]
+}

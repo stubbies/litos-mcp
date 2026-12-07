@@ -17,8 +17,12 @@ import (
 var regexExtSet map[string]struct{}
 
 var (
-	goMethodRecvRe = regexp.MustCompile(`^\s*func\s+\(\s*\w+\s+\*?([A-Za-z_]\w*)\s*\)\s+(\w+)`)
+	// Named: func (r *T) M / Unnamed: func (T) M / func (*T) M
+	goMethodRecvRe = regexp.MustCompile(`^\s*func\s+\(\s*(?:\w+\s+)?\*?([A-Za-z_]\w*)\s*\)\s+(\w+)`)
 	goFuncRe       = regexp.MustCompile(`^\s*func\s+(\w+)`)
+	// Package-level only (no indent). Function-local `var req` must not match.
+	goConstRe = regexp.MustCompile(`^const\s+(\w+)\b`)
+	goVarRe   = regexp.MustCompile(`^var\s+(\w+)\b`)
 	tsClassRe      = regexp.MustCompile(`^\s*(?:export\s+)?(?:abstract\s+)?class\s+(\w+)`)
 	pyClassRe      = regexp.MustCompile(`^\s*class\s+(\w+)`)
 )
@@ -299,6 +303,8 @@ func defaultLangPatterns() map[string][]langPattern {
 		{kind: "type", pattern: regexp.MustCompile(`^\s*type\s+(\w+)\s+struct\b`)},
 		{kind: "interface", pattern: regexp.MustCompile(`^\s*type\s+(\w+)\s+interface\b`)},
 		{kind: "type", pattern: regexp.MustCompile(`^\s*type\s+(\w+)\s+[^(]`)},
+		{kind: "constant", pattern: goConstRe},
+		{kind: "variable", pattern: goVarRe},
 	}
 
 	tsPatterns := []langPattern{

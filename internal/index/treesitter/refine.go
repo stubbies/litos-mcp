@@ -37,6 +37,7 @@ const (
 type defCandidate struct {
 	name      string
 	scope     string
+	kind      string // function / type / ...
 	signature string
 	matchLine int
 	startLine int
@@ -87,8 +88,10 @@ func RefineBoundaries(repoRoot string, symbols []store.SymbolRecord) ([]store.Sy
 			continue
 		}
 
+		matchedCand := make([]bool, len(candidates))
 		for _, idx := range indices {
-			if match, ok := bestMatch(out[idx], candidates); ok {
+			if matchIdx, match, ok := bestMatchIndex(out[idx], candidates); ok {
+				matchedCand[matchIdx] = true
 				out[idx].StartLine = match.startLine
 				out[idx].EndLine = match.endLine
 				out[idx].StartByte = match.startByte
@@ -99,6 +102,31 @@ func RefineBoundaries(repoRoot string, symbols []store.SymbolRecord) ([]store.Sy
 				if match.signature != "" {
 					out[idx].Signature = match.signature
 				}
+			}
+		}
+
+		// Treesitter is authoritative for Go methods: add AST methods the primary
+		// extractor missed (notably unnamed receivers: func (T) M / func (*T) M).
+		if lang == langGo {
+			for i, cand := range candidates {
+				if matchedCand[i] || cand.name == "" {
+					continue
+				}
+				kind := cand.kind
+				if kind == "" {
+					kind = "function"
+				}
+				out = append(out, store.SymbolRecord{
+					Name:      cand.name,
+					FilePath:  relPath,
+					Kind:      kind,
+					Scope:     cand.scope,
+					Signature: cand.signature,
+					StartLine: cand.startLine,
+					EndLine:   cand.endLine,
+					StartByte: cand.startByte,
+					EndByte:   cand.endByte,
+				})
 			}
 		}
 	}
@@ -159,20 +187,31 @@ func collectDefinitions(node, parent *sitter.Node, source []byte, lang langKind,
 		}
 	} else if nodeType == "type_declaration" && lang == langGo {
 		collectGoTypeSpecs(node, source, out)
+	} else if lang == langGo && (nodeType == "const_declaration" || nodeType == "var_declaration") {
+		// Package-level const/var only (skip function-local declarations).
+		if parent != nil && parent.Type() == "source_file" {
+			kind := "constant"
+			if nodeType == "var_declaration" {
+				kind = "variable"
+			}
+			collectGoConstVarSpecs(node, source, kind, out)
+		}
 	} else if isDefinitionNode(nodeType, lang) {
 		if parent != nil && parent.Type() == "decorated_definition" {
 			// Inner definition is represented by the decorated_definition candidate.
 		} else if name := extractName(node, source); name != "" {
 			scope := classScope
+			kind := "function"
 			if lang == langGo && nodeType == "method_declaration" {
 				if recv := goReceiverType(node, source); recv != "" {
 					scope = recv
 				}
 			}
-			appendCandidate(out, node, source, name, scope)
 			if isClassNode(nodeType, lang) {
+				kind = "class"
 				nextClassScope = name
 			}
+			appendCandidate(out, node, source, name, scope, kind)
 		}
 	} else if isClassNode(nodeType, lang) {
 		if name := extractName(node, source); name != "" {
@@ -213,6 +252,7 @@ func decoratedDefCandidate(node *sitter.Node, source []byte, classScope string) 
 	return defCandidate{
 		name:      name,
 		scope:     classScope,
+		kind:      "function",
 		signature: sig,
 		matchLine: matchLine,
 		startLine: startLine,
@@ -232,17 +272,60 @@ func collectGoTypeSpecs(node *sitter.Node, source []byte, out *[]defCandidate) {
 		if nameNode == nil {
 			continue
 		}
-		appendCandidate(out, child, source, nameNode.Content(source), "")
+		appendCandidate(out, child, source, nameNode.Content(source), "", "type")
 	}
 }
 
-func appendCandidate(out *[]defCandidate, node *sitter.Node, source []byte, name, scope string) {
+func collectGoConstVarSpecs(node *sitter.Node, source []byte, kind string, out *[]defCandidate) {
+	var walk func(*sitter.Node)
+	walk = func(n *sitter.Node) {
+		if n == nil {
+			return
+		}
+		switch n.Type() {
+		case "const_spec", "var_spec":
+			for _, name := range goSpecNames(n, source) {
+				appendCandidate(out, n, source, name, "", kind)
+			}
+		default:
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				walk(n.NamedChild(i))
+			}
+		}
+	}
+	walk(node)
+}
+
+func goSpecNames(spec *sitter.Node, source []byte) []string {
+	typeNode := spec.ChildByFieldName("type")
+	valueNode := spec.ChildByFieldName("value")
+	var names []string
+	for i := 0; i < int(spec.NamedChildCount()); i++ {
+		ch := spec.NamedChild(i)
+		if ch == nil {
+			continue
+		}
+		if ch == typeNode || ch == valueNode {
+			break
+		}
+		if ch.Type() == "identifier" {
+			names = append(names, ch.Content(source))
+		}
+	}
+	return names
+}
+
+func appendCandidate(out *[]defCandidate, node *sitter.Node, source []byte, name, scope, kind string) {
 	startByte := int(node.StartByte())
 	endByte := int(node.EndByte())
 	startLine, endLine := linesForRange(source, startByte, endByte)
+	if kind == "" {
+		kind = "function"
+	}
 	*out = append(*out, defCandidate{
 		name:      name,
 		scope:     scope,
+		kind:      kind,
 		signature: signatureFromNode(node, source),
 		matchLine: startLine,
 		startLine: startLine,
@@ -258,12 +341,29 @@ func goReceiverType(node *sitter.Node, source []byte) string {
 		return ""
 	}
 	// receiver parameter_list → parameter_declaration → type
+	// Works for named (r *T) and unnamed (T) / (*T) receivers.
 	for i := 0; i < int(recv.NamedChildCount()); i++ {
 		param := recv.NamedChild(i)
 		if param == nil {
 			continue
 		}
 		typeNode := param.ChildByFieldName("type")
+		if typeNode == nil {
+			// Fallback: last type-like named child.
+			for j := int(param.NamedChildCount()) - 1; j >= 0; j-- {
+				ch := param.NamedChild(j)
+				if ch == nil {
+					continue
+				}
+				switch ch.Type() {
+				case "type_identifier", "pointer_type", "qualified_type", "generic_type":
+					typeNode = ch
+				}
+				if typeNode != nil {
+					break
+				}
+			}
+		}
 		if typeNode == nil {
 			continue
 		}
@@ -399,7 +499,13 @@ func linesForRange(source []byte, startByte, endByte int) (int, int) {
 }
 
 func bestMatch(sym store.SymbolRecord, candidates []defCandidate) (defCandidate, bool) {
-	var best *defCandidate
+	idx, c, ok := bestMatchIndex(sym, candidates)
+	_ = idx
+	return c, ok
+}
+
+func bestMatchIndex(sym store.SymbolRecord, candidates []defCandidate) (int, defCandidate, bool) {
+	bestIdx := -1
 	bestDist := 2
 
 	for i := range candidates {
@@ -411,16 +517,16 @@ func bestMatch(sym store.SymbolRecord, candidates []defCandidate) (defCandidate,
 		if dist > 1 {
 			continue
 		}
-		if best == nil || dist < bestDist || (dist == bestDist && c.matchLine == sym.StartLine) {
-			best = c
+		if bestIdx < 0 || dist < bestDist || (dist == bestDist && c.matchLine == sym.StartLine) {
+			bestIdx = i
 			bestDist = dist
 		}
 	}
 
-	if best == nil {
-		return defCandidate{}, false
+	if bestIdx < 0 {
+		return -1, defCandidate{}, false
 	}
-	return *best, true
+	return bestIdx, candidates[bestIdx], true
 }
 
 func abs(n int) int {

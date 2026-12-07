@@ -25,6 +25,7 @@ func runSearch(args []string) error {
 	limit := fs.Int("limit", 0, "maximum results (default 10)")
 	matchMode := fs.String("match-mode", "", "multi-token FTS match mode: and or or")
 	nameMatch := fs.String("name-match", "", "symbol name lookup: exact or contains")
+	dirFlag := fs.String("dir", "", "repo-relative directory prefix filter")
 	includeTests := fs.Bool("include-tests", false, "include test/mock/generated files")
 	jsonOut := fs.Bool("json", false, "emit JSON to stdout")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -43,6 +44,7 @@ func runSearch(args []string) error {
 		MatchMode:    *matchMode,
 		NameMatch:    *nameMatch,
 		IncludeTests: *includeTests,
+		Dir:          *dirFlag,
 	})
 	if err != nil {
 		return err
@@ -253,7 +255,8 @@ func runMapDir(args []string) error {
 	fs.SetOutput(os.Stderr)
 	rootFlag := fs.String("root", "", "repo root (default: git root or cwd)")
 	defLimit := fs.Int("def-limit", 0, "maximum symbol definitions (default 50)")
-	callLimit := fs.Int("call-limit", 0, "maximum outgoing call entries (default 50)")
+	callLimit := fs.Int("call-limit", 0, "maximum call summary rows (default 15)")
+	includeTests := fs.Bool("include-tests", false, "include test/mock/generated files")
 	jsonOut := fs.Bool("json", false, "emit JSON to stdout")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -266,9 +269,10 @@ func runMapDir(args []string) error {
 	defer env.close()
 
 	result, err := query.MapDirectory(context.Background(), env.store, env.coordinator, query.MapDirectoryOpts{
-		Dir:       dirArg,
-		DefLimit:  *defLimit,
-		CallLimit: *callLimit,
+		Dir:          dirArg,
+		DefLimit:     *defLimit,
+		CallLimit:    *callLimit,
+		IncludeTests: *includeTests,
 	})
 	if err != nil {
 		return err

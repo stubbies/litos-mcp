@@ -38,10 +38,10 @@ func TestFormatSearchHits_FileGrouped(t *testing.T) {
 	got := FormatSearchHits(hits)
 	wantParts := []string{
 		"# src/billing/billing.go",
-		"src/billing/billing.go#function#ProcessPayment L56-82 | func ProcessPayment",
-		"src/billing/billing.go#function#RefundPayment L90-100 | func RefundPayment()",
+		"[src/billing/billing.go#function#ProcessPayment] L56-82: func ProcessPayment",
+		"[src/billing/billing.go#function#RefundPayment] L90-100: func RefundPayment()",
 		"# src/handlers/payment.go",
-		"src/handlers/payment.go#function#PaymentHandler.HandleCharge L21-33",
+		"[src/handlers/payment.go#function#PaymentHandler.HandleCharge] L21-33",
 	}
 	for _, part := range wantParts {
 		if !strings.Contains(got, part) {
@@ -85,12 +85,7 @@ func TestFormatDirectoryMap_Compact(t *testing.T) {
 			},
 		},
 		OutgoingCalls: []store.OutgoingCallEntry{
-			{
-				CalleeName:        "ProcessPayment",
-				FilePath:          "src/handlers/payment.go",
-				Line:              27,
-				EnclosingSymbolID: "src/handlers/payment.go#function#PaymentHandler.HandleCharge",
-			},
+			{CalleeName: "ProcessPayment", Count: 4},
 		},
 	}
 	got := FormatDirectoryMap(result)
@@ -100,8 +95,8 @@ func TestFormatDirectoryMap_Compact(t *testing.T) {
 	if !strings.Contains(got, "defs:") || !strings.Contains(got, "calls:") {
 		t.Fatalf("missing defs/calls sections: %s", got)
 	}
-	if !strings.Contains(got, "src/handlers/payment.go:27 ProcessPayment <-") {
-		t.Fatalf("missing call line: %s", got)
+	if !strings.Contains(got, "ProcessPayment 4") {
+		t.Fatalf("missing compact call summary: %s", got)
 	}
 }
 
@@ -166,7 +161,7 @@ func TestFormatDiffImpact_Compact(t *testing.T) {
 	for _, part := range []string{
 		"diff impact (base=HEAD, files=1):",
 		"changed symbols (1):",
-		"src/billing/billing.go#function#ProcessPayment L56-82 | func ProcessPayment()",
+		"[src/billing/billing.go#function#ProcessPayment] L56-82: func ProcessPayment()",
 		"callers (1): src/handlers/payment.go:27 <-",
 		"unscoped hunks (1):",
 		"go.mod L3-3",

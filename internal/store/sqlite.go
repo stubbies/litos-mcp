@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -146,8 +147,8 @@ func (s *Store) upsertFileOnce(meta FileMeta, symbols []SymbolRecord, callSites 
 
 	stmt, err := tx.Prepare(`
 		INSERT INTO symbols (name, file_path, kind, scope, start_line, end_line, start_byte, end_byte,
-			ordinal, signature, doc_comment, name_tokens, file_class)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ordinal, signature, doc_comment, name_tokens, callees, file_class)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return fmt.Errorf("prepare symbol insert: %w", err)
@@ -162,6 +163,7 @@ func (s *Store) upsertFileOnce(meta FileMeta, symbols []SymbolRecord, callSites 
 		}
 		symbols[i].FileClass = fileClass
 	}
+	attachCalleesFromCallSites(symbols, callSites)
 	for _, sym := range symbols {
 		ordinal := sym.Ordinal
 		if ordinal <= 0 {
@@ -170,7 +172,7 @@ func (s *Store) upsertFileOnce(meta FileMeta, symbols []SymbolRecord, callSites 
 		startByte, endByte := symbolByteColumns(sym)
 		if _, err := stmt.Exec(
 			sym.Name, meta.Path, sym.Kind, sym.Scope, sym.StartLine, sym.EndLine,
-			startByte, endByte, ordinal, sym.Signature, sym.DocComment, sym.NameTokens, fileClass,
+			startByte, endByte, ordinal, sym.Signature, sym.DocComment, sym.NameTokens, sym.Callees, fileClass,
 		); err != nil {
 			return fmt.Errorf("insert symbol %q in %s: %w", sym.Name, meta.Path, err)
 		}
@@ -243,6 +245,44 @@ func (s *Store) upsertFileOnce(meta FileMeta, symbols []SymbolRecord, callSites 
 		return fmt.Errorf("commit upsert for %s: %w", meta.Path, err)
 	}
 	return nil
+}
+
+// attachCalleesFromCallSites fills SymbolRecord.Callees with distinct outgoing
+// callee names for FTS body-aware search (what each symbol calls).
+func attachCalleesFromCallSites(symbols []SymbolRecord, callSites []CallSiteRecord) {
+	if len(symbols) == 0 || len(callSites) == 0 {
+		return
+	}
+	byID := make(map[string]map[string]struct{}, len(symbols))
+	for _, call := range callSites {
+		name := strings.TrimSpace(call.CalleeName)
+		if name == "" {
+			continue
+		}
+		enc := ResolveEnclosingSymbolRecord(symbols, call.Line)
+		if enc == nil {
+			continue
+		}
+		id := FormatSymbolID(*enc)
+		set := byID[id]
+		if set == nil {
+			set = make(map[string]struct{})
+			byID[id] = set
+		}
+		set[name] = struct{}{}
+	}
+	for i := range symbols {
+		set := byID[FormatSymbolID(symbols[i])]
+		if len(set) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(set))
+		for n := range set {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		symbols[i].Callees = strings.Join(names, " ")
+	}
 }
 
 // RemoveFile deletes all symbols and the files row for a path no longer on disk.
@@ -655,22 +695,40 @@ func (s *Store) ListOutgoingCallsInRange(filePath string, startLine, endLine int
 	return calls, nil
 }
 
-// MapDirectory returns symbol definitions and outgoing calls under a repo-relative directory prefix.
+// MapDirectoryOpts configures MapDirectory.
+type MapDirectoryOpts struct {
+	Dir          string
+	DefLimit     int
+	CallLimit    int
+	IncludeTests bool // default false: exclude *_test.go / test paths from defs+calls
+}
+
+// MapDirectory returns symbol definitions and a compact outgoing-call summary under a directory prefix.
 func (s *Store) MapDirectory(dir string, defLimit, callLimit int) (DirectoryMap, error) {
-	dir = strings.Trim(strings.TrimSpace(dir), "/")
+	return s.MapDirectoryWithOptions(MapDirectoryOpts{Dir: dir, DefLimit: defLimit, CallLimit: callLimit})
+}
+
+// MapDirectoryWithOptions returns a directory architecture sketch.
+func (s *Store) MapDirectoryWithOptions(opts MapDirectoryOpts) (DirectoryMap, error) {
+	dir := strings.Trim(strings.TrimSpace(opts.Dir), "/")
 	if dir == "" {
 		return DirectoryMap{}, fmt.Errorf("dir is required")
 	}
+	defLimit := opts.DefLimit
 	if defLimit <= 0 {
 		defLimit = 50
 	}
+	callLimit := opts.CallLimit
 	if callLimit <= 0 {
-		callLimit = 50
+		callLimit = 15
 	}
 
 	where, args := dirPrefixWhere(dir)
+	if !opts.IncludeTests {
+		where += " AND file_class = 0"
+	}
 
-	definitions, err := s.mapDirectoryDefinitions(where, args, defLimit)
+	definitions, omitted, err := s.mapDirectoryDefinitions(where, args, defLimit)
 	if err != nil {
 		return DirectoryMap{}, err
 	}
@@ -701,6 +759,7 @@ func (s *Store) MapDirectory(dir string, defLimit, callLimit int) (DirectoryMap,
 		OutgoingCalls:     outgoing,
 		DefinitionCount:   defCount,
 		OutgoingCallCount: callCount,
+		OmittedByFile:     omitted,
 	}, nil
 }
 
@@ -709,68 +768,211 @@ func dirPrefixWhere(dir string) (string, []any) {
 	return `(file_path = ? OR file_path LIKE ? ESCAPE '\')`, []any{dir, escapeLike(prefix) + "%"}
 }
 
-func (s *Store) mapDirectoryDefinitions(where string, args []any, limit int) ([]OutlineEntry, error) {
+func (s *Store) mapDirectoryDefinitions(where string, args []any, limit int) ([]OutlineEntry, map[string]int, error) {
+	// Load all definitions under the prefix, then distribute fairly across files so
+	// later alphabet files (r–z) are not starved when early files fill def_limit.
 	sql := fmt.Sprintf(`
 		SELECT name, file_path, kind, scope, start_line, end_line, ordinal, signature, doc_comment
 		FROM symbols
 		WHERE %s
 		ORDER BY file_path, start_line
-		LIMIT ?
 	`, where)
-	queryArgs := append(append([]any{}, args...), limit)
 
-	rows, err := s.db.Query(sql, queryArgs...)
+	rows, err := s.db.Query(sql, args...)
 	if err != nil {
-		return nil, fmt.Errorf("map directory definitions: %w", err)
+		return nil, nil, fmt.Errorf("map directory definitions: %w", err)
 	}
 	defer rows.Close()
 
-	var entries []OutlineEntry
+	byFile := make(map[string][]OutlineEntry)
+	var fileOrder []string
 	for rows.Next() {
 		var rec SymbolRecord
 		if err := rows.Scan(
 			&rec.Name, &rec.FilePath, &rec.Kind, &rec.Scope, &rec.StartLine, &rec.EndLine,
 			&rec.Ordinal, &rec.Signature, &rec.DocComment,
 		); err != nil {
-			return nil, fmt.Errorf("scan map definition: %w", err)
+			return nil, nil, fmt.Errorf("scan map definition: %w", err)
 		}
-		entries = append(entries, OutlineEntryFromRecord(rec))
+		entry := OutlineEntryFromRecord(rec)
+		if _, ok := byFile[rec.FilePath]; !ok {
+			fileOrder = append(fileOrder, rec.FilePath)
+		}
+		byFile[rec.FilePath] = append(byFile[rec.FilePath], entry)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate map definitions: %w", err)
+		return nil, nil, fmt.Errorf("iterate map definitions: %w", err)
 	}
-	return entries, nil
+
+	for _, fp := range fileOrder {
+		sort.SliceStable(byFile[fp], func(i, j int) bool {
+			pi, pj := mapDefPriority(byFile[fp][i]), mapDefPriority(byFile[fp][j])
+			if pi != pj {
+				return pi < pj
+			}
+			return byFile[fp][i].StartLine < byFile[fp][j].StartLine
+		})
+	}
+
+	total := 0
+	for _, defs := range byFile {
+		total += len(defs)
+	}
+	if total <= limit {
+		out := make([]OutlineEntry, 0, total)
+		for _, fp := range fileOrder {
+			out = append(out, byFile[fp]...)
+		}
+		return out, nil, nil
+	}
+
+	// Round-robin across files (each file already priority-sorted).
+	cursors := make(map[string]int, len(fileOrder))
+	out := make([]OutlineEntry, 0, limit)
+	for len(out) < limit {
+		progress := false
+		for _, fp := range fileOrder {
+			if len(out) >= limit {
+				break
+			}
+			idx := cursors[fp]
+			if idx >= len(byFile[fp]) {
+				continue
+			}
+			out = append(out, byFile[fp][idx])
+			cursors[fp] = idx + 1
+			progress = true
+		}
+		if !progress {
+			break
+		}
+	}
+
+	omitted := make(map[string]int)
+	for _, fp := range fileOrder {
+		left := len(byFile[fp]) - cursors[fp]
+		if left > 0 {
+			omitted[fp] = left
+		}
+	}
+	if len(omitted) == 0 {
+		omitted = nil
+	}
+	return out, omitted, nil
+}
+
+// mapDefPriority ranks definitions for map_directory truncation (lower = keep first).
+func mapDefPriority(e OutlineEntry) int {
+	kind := strings.ToLower(e.Kind)
+	switch kind {
+	case "type", "class", "interface", "struct", "enum":
+		return 0
+	case "function", "method", "func", "constructor":
+		return 1
+	default:
+		if e.Symbol != "" {
+			r := []rune(e.Symbol)[0]
+			if unicode.IsUpper(r) {
+				return 2
+			}
+		}
+		return 3
+	}
 }
 
 func (s *Store) mapDirectoryOutgoingCalls(where string, args []any, limit int) ([]OutgoingCallEntry, error) {
+	localNames := make(map[string]struct{})
+	symSQL := fmt.Sprintf(`SELECT DISTINCT name FROM symbols WHERE %s`, where)
+	symRows, err := s.db.Query(symSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("map directory local symbols: %w", err)
+	}
+	for symRows.Next() {
+		var name string
+		if err := symRows.Scan(&name); err != nil {
+			symRows.Close()
+			return nil, fmt.Errorf("scan map local symbol: %w", err)
+		}
+		if name != "" {
+			localNames[name] = struct{}{}
+		}
+	}
+	if err := symRows.Err(); err != nil {
+		symRows.Close()
+		return nil, err
+	}
+	symRows.Close()
+
 	sql := fmt.Sprintf(`
-		SELECT callee_name, file_path, line, MIN(enclosing_symbol_id)
+		SELECT callee_name, COUNT(*) AS cnt
 		FROM call_sites
 		WHERE %s
-		GROUP BY callee_name, file_path, line
-		ORDER BY file_path, line
-		LIMIT ?
+		GROUP BY callee_name
+		ORDER BY cnt DESC, callee_name
 	`, where)
-	queryArgs := append(append([]any{}, args...), limit)
 
-	rows, err := s.db.Query(sql, queryArgs...)
+	rows, err := s.db.Query(sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("map directory outgoing calls: %w", err)
 	}
 	defer rows.Close()
 
-	var calls []OutgoingCallEntry
+	type counted struct {
+		name  string
+		count int
+		local bool
+	}
+	var all []counted
 	for rows.Next() {
-		var entry OutgoingCallEntry
-		if err := rows.Scan(&entry.CalleeName, &entry.FilePath, &entry.Line, &entry.EnclosingSymbolID); err != nil {
+		var name string
+		var cnt int
+		if err := rows.Scan(&name, &cnt); err != nil {
 			return nil, fmt.Errorf("scan map outgoing call: %w", err)
 		}
-		calls = append(calls, entry)
+		if name == "" || isMapCallNoise(name) {
+			continue
+		}
+		_, local := localNames[name]
+		all = append(all, counted{name: name, count: cnt, local: local})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate map outgoing calls: %w", err)
 	}
+
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].local != all[j].local {
+			return all[i].local
+		}
+		if all[i].count != all[j].count {
+			return all[i].count > all[j].count
+		}
+		return all[i].name < all[j].name
+	})
+
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+	}
+	calls := make([]OutgoingCallEntry, 0, len(all))
+	for _, c := range all {
+		calls = append(calls, OutgoingCallEntry{CalleeName: c.name, Count: c.count})
+	}
 	return calls, nil
+}
+
+func isMapCallNoise(name string) bool {
+	switch name {
+	case "Helper", "Fatalf", "Errorf", "Fatal", "Error", "Fail", "FailNow",
+		"Skip", "Skipf", "SkipNow", "Log", "Logf", "Parallel", "Cleanup",
+		"WriteHeader", "Write", "Header", "String",
+		"Printf", "Sprintf", "Fprintf", "Println", "Print", "Sprint",
+		"len", "append", "make", "close", "copy", "delete", "panic", "recover", "new",
+		"Lock", "Unlock", "RLock", "RUnlock", "Done", "Wait", "Add",
+		"Context", "Background", "TODO", "WithCancel", "WithTimeout",
+		"Marshal", "Unmarshal", "Encode", "Decode":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Store) countDirRows(table, where string, args []any) (int, error) {
@@ -864,32 +1066,44 @@ func (s *Store) SearchWithOptions(query string, limit int, opts SearchOptions) (
 		limit = 10
 	}
 
-	includeTests := opts.IncludeTests || IsTestDirectory(opts.Dir)
+	dir := strings.Trim(strings.TrimSpace(opts.Dir), "/")
+	includeTests := opts.IncludeTests || IsTestDirectory(dir)
 
 	nameMatch, err := parseNameMatch(opts.NameMatch)
 	if err != nil {
 		return nil, err
 	}
 	if nameMatch != "" {
-		hits, err := s.searchByName(query, limit, nameMatch, includeTests)
+		hits, err := s.searchByName(query, limit, nameMatch, includeTests, dir)
 		if err != nil {
 			return nil, err
-		}
-		if !includeTests && len(hits) == 0 {
-			hits, err = s.searchByName(query, limit, nameMatch, true)
-			if err != nil {
-				return nil, err
-			}
 		}
 		annotateMatchedIn(query, hits)
 		return hits, nil
 	}
 
 	matchMode := normalizeMatchMode(opts.MatchMode)
+	hits, err := s.searchFTSWithFallback(query, limit, matchMode, includeTests, dir)
+	if err != nil {
+		return nil, err
+	}
+	// Multi-term AND with zero hits → automatic OR fallback (same call, BM25-ranked).
+	// Do not auto-expand into test files; callers must pass IncludeTests or a test dir.
+	if len(hits) == 0 && matchMode == "and" && len(SplitSearchTerms(query)) > 1 {
+		hits, err = s.searchFTSWithFallback(query, limit, "or", includeTests, dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	annotateMatchedIn(query, hits)
+	return hits, nil
+}
+
+func (s *Store) searchFTSWithFallback(query string, limit int, matchMode string, includeTests bool, dir string) ([]SearchHit, error) {
 	ftsQuery := BuildFTSQuery(query, matchMode)
-	hits, err := s.searchFTS(ftsQuery, limit, includeTests)
+	hits, err := s.searchFTS(ftsQuery, limit, includeTests, dir)
 	if err != nil || len(hits) == 0 {
-		fallback, fbErr := s.searchLikeFallback(query, limit, matchMode, includeTests)
+		fallback, fbErr := s.searchLikeFallback(query, limit, matchMode, includeTests, dir)
 		if fbErr != nil {
 			return nil, fbErr
 		}
@@ -898,20 +1112,6 @@ func (s *Store) SearchWithOptions(query string, limit int, opts SearchOptions) (
 		}
 		hits = fallback
 	}
-	if !includeTests && len(hits) == 0 {
-		hits, err = s.searchFTS(ftsQuery, limit, true)
-		if err != nil || len(hits) == 0 {
-			fallback, fbErr := s.searchLikeFallback(query, limit, matchMode, true)
-			if fbErr != nil {
-				return nil, fbErr
-			}
-			if err != nil && len(fallback) == 0 {
-				return nil, err
-			}
-			hits = fallback
-		}
-	}
-	annotateMatchedIn(query, hits)
 	return hits, nil
 }
 
@@ -935,9 +1135,9 @@ func parseNameMatch(mode string) (string, error) {
 	}
 }
 
-func (s *Store) searchByName(query string, limit int, mode string, includeTests bool) ([]SearchHit, error) {
-	query = strings.TrimSpace(query)
-	if query == "" {
+func (s *Store) searchByName(query string, limit int, mode string, includeTests bool, dir string) ([]SearchHit, error) {
+	terms := SplitSearchTerms(query)
+	if len(terms) == 0 {
 		return nil, nil
 	}
 
@@ -945,28 +1145,54 @@ func (s *Store) searchByName(query string, limit int, mode string, includeTests 
 	if !includeTests {
 		classFilter = " AND file_class = 0"
 	}
+	dirFilter, dirArgs := dirPrefixFilter(dir, "")
 
+	// Multi-term name_match always ORs terms and ranks by how many terms match.
+	if len(terms) == 1 {
+		return s.searchByNameSingle(terms[0], limit, mode, classFilter, dirFilter, dirArgs)
+	}
+	return s.searchByNameMulti(terms, limit, mode, classFilter, dirFilter, dirArgs)
+}
+
+func dirPrefixFilter(dir, colPrefix string) (string, []any) {
+	dir = strings.Trim(strings.TrimSpace(dir), "/")
+	if dir == "" {
+		return "", nil
+	}
+	col := "file_path"
+	if colPrefix != "" {
+		col = colPrefix + "file_path"
+	}
+	prefix := dir + "/"
+	return fmt.Sprintf(" AND (%s = ? OR %s LIKE ? ESCAPE '\\')", col, col), []any{dir, escapeLike(prefix) + "%"}
+}
+
+func (s *Store) searchByNameSingle(term string, limit int, mode, classFilter, dirFilter string, dirArgs []any) ([]SearchHit, error) {
 	var sql string
-	var args []any
+	args := make([]any, 0, 4+len(dirArgs))
 	if mode == "exact" {
 		sql = `
-			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
+			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature, callees
 			FROM symbols
-			WHERE name = ?` + classFilter + `
+			WHERE name = ?` + classFilter + dirFilter + `
 			ORDER BY file_class ASC, file_path, start_line
 			LIMIT ?
 		`
-		args = []any{query, limit}
+		args = append(args, term)
+		args = append(args, dirArgs...)
+		args = append(args, limit)
 	} else {
-		pattern := "%" + escapeLike(query) + "%"
+		pattern := "%" + escapeLike(term) + "%"
 		sql = `
-			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
+			SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature, callees
 			FROM symbols
-			WHERE name LIKE ? ESCAPE '\'` + classFilter + `
+			WHERE name LIKE ? ESCAPE '\'` + classFilter + dirFilter + `
 			ORDER BY file_class ASC, file_path, start_line
 			LIMIT ?
 		`
-		args = []any{pattern, limit}
+		args = append(args, pattern)
+		args = append(args, dirArgs...)
+		args = append(args, limit)
 	}
 
 	rows, err := s.db.Query(sql, args...)
@@ -977,21 +1203,63 @@ func (s *Store) searchByName(query string, limit int, mode string, includeTests 
 	return scanSearchHits(rows)
 }
 
-func (s *Store) searchFTS(ftsQuery string, limit int, includeTests bool) ([]SearchHit, error) {
+func (s *Store) searchByNameMulti(terms []string, limit int, mode, classFilter, dirFilter string, dirArgs []any) ([]SearchHit, error) {
+	termClauses := make([]string, 0, len(terms))
+	args := make([]any, 0, len(terms)+len(dirArgs)+1)
+	scoreParts := make([]string, 0, len(terms))
+	for _, term := range terms {
+		if mode == "exact" {
+			termClauses = append(termClauses, "name = ?")
+			args = append(args, term)
+			scoreParts = append(scoreParts, "CASE WHEN name = ? THEN 1 ELSE 0 END")
+		} else {
+			pattern := "%" + escapeLike(term) + "%"
+			termClauses = append(termClauses, "name LIKE ? ESCAPE '\\'")
+			args = append(args, pattern)
+			scoreParts = append(scoreParts, "CASE WHEN name LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END")
+		}
+	}
+	// Score args repeat the same predicates.
+	scoreArgs := make([]any, len(args))
+	copy(scoreArgs, args)
+
+	sql := fmt.Sprintf(`
+		SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature, callees
+		FROM symbols
+		WHERE (%s)%s%s
+		ORDER BY (%s) DESC, file_class ASC, file_path, start_line
+		LIMIT ?
+	`, strings.Join(termClauses, " OR "), classFilter, dirFilter, strings.Join(scoreParts, " + "))
+
+	queryArgs := append(append(append([]any{}, args...), dirArgs...), scoreArgs...)
+	queryArgs = append(queryArgs, limit)
+
+	rows, err := s.db.Query(sql, queryArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("multi name search: %w", err)
+	}
+	defer rows.Close()
+	return scanSearchHits(rows)
+}
+
+func (s *Store) searchFTS(ftsQuery string, limit int, includeTests bool, dir string) ([]SearchHit, error) {
 	classFilter := ""
 	if !includeTests {
 		classFilter = " AND s.file_class = 0"
 	}
-	// bm25 weights: name, name_tokens, scope, signature, doc_comment, file_path, kind
+	dirFilter, dirArgs := dirPrefixFilter(dir, "s.")
+	args := append([]any{ftsQuery}, dirArgs...)
+	args = append(args, limit)
+	// bm25 weights: name, name_tokens, scope, signature, doc_comment, file_path, kind, callees
 	rows, err := s.db.Query(`
-		SELECT s.file_path, s.name, s.kind, s.start_line, s.end_line, s.scope, s.ordinal, s.signature
+		SELECT s.file_path, s.name, s.kind, s.start_line, s.end_line, s.scope, s.ordinal, s.signature, s.callees
 		FROM symbols_fts f
 		JOIN symbols s ON f.rowid = s.id
-		WHERE symbols_fts MATCH ?`+classFilter+`
-		ORDER BY (bm25(symbols_fts, 10.0, 5.0, 2.5, 1.5, 1.0, 1.5, 0.5) + (s.file_class * 2.5)) ASC,
+		WHERE symbols_fts MATCH ?`+classFilter+dirFilter+`
+		ORDER BY (bm25(symbols_fts, 10.0, 5.0, 2.5, 1.5, 1.0, 1.5, 0.5, 0.5) + (s.file_class * 2.5)) ASC,
 			s.file_path ASC, s.start_line ASC
 		LIMIT ?
-	`, ftsQuery, limit)
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -999,19 +1267,19 @@ func (s *Store) searchFTS(ftsQuery string, limit int, includeTests bool) ([]Sear
 	return scanSearchHits(rows)
 }
 
-func (s *Store) searchLikeFallback(query string, limit int, matchMode string, includeTests bool) ([]SearchHit, error) {
-	tokens := strings.Fields(strings.TrimSpace(query))
+func (s *Store) searchLikeFallback(query string, limit int, matchMode string, includeTests bool, dir string) ([]SearchHit, error) {
+	tokens := SplitSearchTerms(query)
 	if len(tokens) == 0 {
 		return nil, nil
 	}
 
 	tokenClauses := make([]string, 0, len(tokens))
-	args := make([]any, 0, len(tokens)*6)
+	args := make([]any, 0, len(tokens)*6+3)
 	for _, tok := range tokens {
 		pattern := "%" + escapeLike(tok) + "%"
 		tokenClauses = append(tokenClauses,
-			"(name LIKE ? ESCAPE '\\' OR name_tokens LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\' OR scope LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\' OR doc_comment LIKE ? ESCAPE '\\')")
-		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern)
+			"(name LIKE ? ESCAPE '\\' OR name_tokens LIKE ? ESCAPE '\\' OR file_path LIKE ? ESCAPE '\\' OR scope LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\' OR doc_comment LIKE ? ESCAPE '\\' OR callees LIKE ? ESCAPE '\\')")
+		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
 	}
 
 	joiner := " AND "
@@ -1023,14 +1291,16 @@ func (s *Store) searchLikeFallback(query string, limit int, matchMode string, in
 	if !includeTests {
 		classFilter = " AND file_class = 0"
 	}
+	dirFilter, dirArgs := dirPrefixFilter(dir, "")
 
 	sql := fmt.Sprintf(`
-		SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature
+		SELECT file_path, name, kind, start_line, end_line, scope, ordinal, signature, callees
 		FROM symbols
-		WHERE (%s)%s
+		WHERE (%s)%s%s
 		ORDER BY file_class ASC, file_path, start_line
 		LIMIT ?
-	`, strings.Join(tokenClauses, joiner), classFilter)
+	`, strings.Join(tokenClauses, joiner), classFilter, dirFilter)
+	args = append(args, dirArgs...)
 	args = append(args, limit)
 
 	rows, err := s.db.Query(sql, args...)
@@ -1046,7 +1316,7 @@ func scanSearchHits(rows *sql.Rows) ([]SearchHit, error) {
 	for rows.Next() {
 		var h SearchHit
 		var ordinal int
-		if err := rows.Scan(&h.FilePath, &h.Symbol, &h.Kind, &h.StartLine, &h.EndLine, &h.Scope, &ordinal, &h.Signature); err != nil {
+		if err := rows.Scan(&h.FilePath, &h.Symbol, &h.Kind, &h.StartLine, &h.EndLine, &h.Scope, &ordinal, &h.Signature, &h.Callees); err != nil {
 			return nil, fmt.Errorf("scan search hit: %w", err)
 		}
 		h.SymbolID = FormatSymbolID(SymbolRecord{
@@ -1313,6 +1583,7 @@ func inferMatchedIn(tokens []string, hit SearchHit) string {
 		{hit.FilePath, "path"},
 		{hit.Kind, "kind"},
 		{hit.Scope, "scope"},
+		{hit.Callees, "callees"},
 	}
 	for _, check := range checks {
 		fieldLower := strings.ToLower(check.field)

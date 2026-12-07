@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -564,9 +565,11 @@ func TestSanitizeFTSQuery(t *testing.T) {
 	}{
 		{"", "and", `""`},
 		{"  foo  ", "and", `"foo"`},
-		{"jwt verification", "and", `"jwt" "verification"`},
+		{"jwt verification", "and", `"jwt" AND "verification"`},
 		{"jwt verification", "or", `"jwt" OR "verification"`},
 		{"ProcessPayment", "and", `("ProcessPayment" OR ("process" "payment"))`},
+		{"HealthChecks Active healthy Available", "and",
+			`("HealthChecks" OR ("health" "checks")) AND "Active" AND "healthy" AND "Available"`},
 	}
 	for _, tc := range tests {
 		got := store.SanitizeFTSQuery(tc.in, tc.mode)
@@ -619,6 +622,35 @@ func TestSearch_SubTokenFTSAndFileClassRanking(t *testing.T) {
 	}
 	if hits[0].FilePath != "src/billing/middleware.go" {
 		t.Fatalf("with tests, top hit = %s, want prod file first", hits[0].FilePath)
+	}
+}
+
+func TestSearch_NoAutoFallbackToTests(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "pkg/passive_health_test.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "TestStaticUpstreamUnhealthyAtMaxFails", Kind: "function", StartLine: 181, EndLine: 198},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchWithOptions("unhealthy", 10, store.SearchOptions{Dir: "pkg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("default search leaked tests: %+v", hits)
+	}
+	hits, err = st.SearchWithOptions("unhealthy", 10, store.SearchOptions{Dir: "pkg", IncludeTests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 {
+		t.Fatal("include_tests=true should find test symbol")
 	}
 }
 
@@ -694,16 +726,16 @@ func TestSearch_MatchModeOR(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// AND mode: no symbol contains both tokens.
+	// AND with zero intersection auto-falls back to OR in the same call.
 	hits, err := st.SearchWithOptions("Alpha Beta", 10, store.SearchOptions{MatchMode: "and"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 0 {
-		t.Fatalf("AND mode: got %d hits, want 0", len(hits))
+	if len(hits) != 2 {
+		t.Fatalf("AND→OR fallback: got %d hits, want 2", len(hits))
 	}
 
-	// OR mode: each token matches a different symbol.
+	// Explicit OR mode: each token matches a different symbol.
 	hits, err = st.SearchWithOptions("Alpha Beta", 10, store.SearchOptions{MatchMode: "or"})
 	if err != nil {
 		t.Fatal(err)
@@ -811,6 +843,87 @@ func TestFormatAndParseSymbolID(t *testing.T) {
 	if parsed.FilePath != rec.FilePath || parsed.Kind != rec.Kind ||
 		parsed.Name != rec.Name || parsed.Scope != "" || parsed.Ordinal != 1 {
 		t.Fatalf("parsed = %+v, want %+v", parsed, rec)
+	}
+}
+
+func TestParseSymbolID_StripsCopiedLineRange(t *testing.T) {
+	cases := []string{
+		"modules/caddyhttp/reverseproxy/healthchecks.go#function#Handler.doActiveHealthCheck L391-581",
+		"modules/caddyhttp/reverseproxy/healthchecks.go#function#Handler.doActiveHealthCheck|L391-581",
+		"modules/caddyhttp/reverseproxy/healthchecks.go#function#Handler.doActiveHealthCheck | L391-581 | func ...",
+		"[modules/caddyhttp/reverseproxy/healthchecks.go#function#Handler.doActiveHealthCheck] L391-581: func ...",
+		"id: modules/caddyhttp/reverseproxy/healthchecks.go#function#Handler.doActiveHealthCheck (L391-581)",
+	}
+	for _, raw := range cases {
+		parsed, err := store.ParseSymbolID(raw)
+		if err != nil {
+			t.Fatalf("ParseSymbolID(%q): %v", raw, err)
+		}
+		if parsed.Name != "doActiveHealthCheck" || parsed.Scope != "Handler" {
+			t.Fatalf("ParseSymbolID(%q) = %+v", raw, parsed)
+		}
+	}
+	raw2 := "modules/caddyhttp/reverseproxy/hosts.go#type#Upstream | L35-74 | type Upstream struct"
+	parsed2, err := store.ParseSymbolID(raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed2.Name != "Upstream" || parsed2.Kind != "type" {
+		t.Fatalf("parsed2 = %+v", parsed2)
+	}
+}
+
+func TestSearch_CalleesFTSColumn(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "modules/caddyhttp/reverseproxy/reverseproxy.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "Provision", Kind: "function", Scope: "Handler", StartLine: 10, EndLine: 40, Signature: "func (h *Handler) Provision()"},
+		{Name: "proxyLoopIteration", Kind: "function", Scope: "Handler", StartLine: 50, EndLine: 80, Signature: "func (h *Handler) proxyLoopIteration()"},
+		{Name: "Unrelated", Kind: "function", StartLine: 90, EndLine: 95},
+	}, []store.CallSiteRecord{
+		{CalleeName: "activeHealthChecker", FilePath: "modules/caddyhttp/reverseproxy/reverseproxy.go", Line: 22},
+		{CalleeName: "Select", FilePath: "modules/caddyhttp/reverseproxy/reverseproxy.go", Line: 60},
+		{CalleeName: "Available", FilePath: "modules/caddyhttp/reverseproxy/reverseproxy.go", Line: 61},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchWithOptions("activeHealthChecker", 10, store.SearchOptions{
+		Dir: "modules/caddyhttp/reverseproxy/reverseproxy.go",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundProvision := false
+	for _, h := range hits {
+		if h.Symbol == "Provision" && h.Scope == "Handler" {
+			foundProvision = true
+			break
+		}
+	}
+	if !foundProvision {
+		t.Fatalf("expected Handler.Provision via callees FTS; hits=%+v", hits)
+	}
+
+	hits, err = st.SearchWithOptions("Available Select", 10, store.SearchOptions{
+		Dir: "modules/caddyhttp/reverseproxy/reverseproxy.go",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundProxy := false
+	for _, h := range hits {
+		if h.Symbol == "proxyLoopIteration" {
+			foundProxy = true
+			break
+		}
+	}
+	if !foundProxy {
+		t.Fatalf("expected Handler.proxyLoopIteration via callees FTS; hits=%+v", hits)
 	}
 }
 
@@ -1453,5 +1566,250 @@ func TestRemoveCache_MissingCacheNoError(t *testing.T) {
 	}
 	if len(removed) != 0 {
 		t.Fatalf("removed = %v, want empty", removed)
+	}
+}
+
+func TestSearch_DirPrefixFilter(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "pkg/a/foo.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "SharedName", Kind: "function", StartLine: 1, EndLine: 2},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "pkg/b/bar.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "SharedName", Kind: "function", StartLine: 1, EndLine: 2},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchWithOptions("SharedName", 10, store.SearchOptions{Dir: "pkg/a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].FilePath != "pkg/a/foo.go" {
+		t.Fatalf("dir filter hits = %+v, want only pkg/a/foo.go", hits)
+	}
+}
+
+func TestSearch_NameMatchMultiTermOR(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "h.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "ActiveHealthChecks", Kind: "type", StartLine: 1, EndLine: 5},
+		{Name: "doActiveHealthCheck", Kind: "function", StartLine: 10, EndLine: 20},
+		{Name: "Other", Kind: "function", StartLine: 30, EndLine: 40},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchWithOptions(
+		"ActiveHealthChecks doActiveHealthCheck setAvailable",
+		10,
+		store.SearchOptions{NameMatch: "contains"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) < 2 {
+		t.Fatalf("got %d hits, want >= 2: %+v", len(hits), hits)
+	}
+	names := map[string]bool{}
+	for _, h := range hits {
+		names[h.Symbol] = true
+	}
+	if !names["ActiveHealthChecks"] || !names["doActiveHealthCheck"] {
+		t.Fatalf("missing expected names in %+v", hits)
+	}
+	if names["Other"] {
+		t.Fatalf("unexpected Other hit: %+v", hits)
+	}
+}
+
+func TestSearch_PunctuatedFTSQuery(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "hosts.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "Available", Kind: "method", Scope: "Upstream", StartLine: 80, EndLine: 90},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchWithOptions(".Available()", 10, store.SearchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Symbol != "Available" {
+		t.Fatalf("punctuated FTS hits = %+v", hits)
+	}
+}
+
+func TestMapDirectory_FairDefDistribution(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Early alphabet file with many defs would starve later files under old LIMIT.
+	early := make([]store.SymbolRecord, 0, 20)
+	for i := 0; i < 20; i++ {
+		early = append(early, store.SymbolRecord{
+			Name: fmt.Sprintf("Early%d", i), Kind: "function", StartLine: i + 1, EndLine: i + 1,
+		})
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "dir/alpha.go", MtimeNs: 1, Size: 1}, early, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "dir/selectionpolicies.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "Select", Kind: "method", Scope: "RoundRobin", StartLine: 1, EndLine: 5, Signature: "func Select()"},
+		{Name: "Selector", Kind: "type", StartLine: 10, EndLine: 12},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "dir/reverseproxy.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "LoadBalancing", Kind: "type", StartLine: 1, EndLine: 8},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := st.MapDirectory("dir", 6, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]int{}
+	for _, d := range m.Definitions {
+		files[d.FilePath]++
+	}
+	if files["dir/selectionpolicies.go"] == 0 || files["dir/reverseproxy.go"] == 0 {
+		t.Fatalf("later files starved: defs=%+v omitted=%v", m.Definitions, m.OmittedByFile)
+	}
+	if m.OmittedByFile["dir/alpha.go"] == 0 {
+		t.Fatalf("expected alpha.go omissions, got %v", m.OmittedByFile)
+	}
+}
+
+func TestMapDirectory_ExcludesTestsAndSummarizesCalls(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "pkg/hosts.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "Available", Kind: "function", Scope: "Upstream", StartLine: 10, EndLine: 20},
+		{Name: "setHealthy", Kind: "function", Scope: "Upstream", StartLine: 30, EndLine: 40},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFile(store.FileMeta{Path: "pkg/hosts_test.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "TestAvailable", Kind: "function", StartLine: 1, EndLine: 10},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, cs := range []store.CallSiteRecord{
+		{CalleeName: "Available", FilePath: "pkg/hosts.go", Line: 50, Col: 1},
+		{CalleeName: "Available", FilePath: "pkg/hosts.go", Line: 51, Col: 1},
+		{CalleeName: "Available", FilePath: "pkg/hosts.go", Line: 52, Col: 1},
+		{CalleeName: "setHealthy", FilePath: "pkg/hosts.go", Line: 60, Col: 1},
+		{CalleeName: "Helper", FilePath: "pkg/hosts_test.go", Line: 5, Col: 1},
+		{CalleeName: "Fatalf", FilePath: "pkg/hosts_test.go", Line: 6, Col: 1},
+		{CalleeName: "WriteHeader", FilePath: "pkg/hosts_test.go", Line: 7, Col: 1},
+	} {
+		insertCallSite(t, st, cs)
+	}
+
+	m, err := st.MapDirectoryWithOptions(store.MapDirectoryOpts{Dir: "pkg", DefLimit: 20, CallLimit: 15})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range m.Definitions {
+		if strings.Contains(d.FilePath, "_test.go") {
+			t.Fatalf("test def leaked: %+v", d)
+		}
+	}
+	if m.DefinitionCount != 2 {
+		t.Fatalf("def count=%d want 2 (prod only)", m.DefinitionCount)
+	}
+	if len(m.OutgoingCalls) == 0 {
+		t.Fatal("expected call summary")
+	}
+	for _, c := range m.OutgoingCalls {
+		if c.FilePath != "" || c.Count <= 0 {
+			t.Fatalf("expected summary rows with counts, got %+v", c)
+		}
+		switch c.CalleeName {
+		case "Helper", "Fatalf", "WriteHeader":
+			t.Fatalf("noise/test callee in summary: %+v", c)
+		}
+	}
+	if m.OutgoingCalls[0].CalleeName != "Available" || m.OutgoingCalls[0].Count != 3 {
+		t.Fatalf("top callee = %+v, want Available 3", m.OutgoingCalls[0])
+	}
+
+	withTests, err := st.MapDirectoryWithOptions(store.MapDirectoryOpts{
+		Dir: "pkg", DefLimit: 20, CallLimit: 15, IncludeTests: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withTests.DefinitionCount < 3 {
+		t.Fatalf("include_tests def count=%d want >=3", withTests.DefinitionCount)
+	}
+}
+
+func TestFindCallers_MethodSymbolIDUsesBareName(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertFile(store.FileMeta{Path: "hosts.go", MtimeNs: 1, Size: 1}, []store.SymbolRecord{
+		{Name: "Available", Kind: "method", Scope: "Upstream", StartLine: 80, EndLine: 90},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	insertCallSite(t, st, store.CallSiteRecord{
+		CalleeName:    "Available",
+		FilePath:      "selection.go",
+		Line:          10,
+		Col:           5,
+		Qualifier:     "u",
+		EnclosingName: "Select",
+		EnclosingKind: "method",
+	})
+
+	id := "hosts.go#method#Upstream.Available"
+	rec, err := st.GetSymbolByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Name != "Available" || rec.Scope != "Upstream" {
+		t.Fatalf("parsed record = %+v, want Name=Available Scope=Upstream", rec)
+	}
+
+	hits, err := st.FindCallersWithOptions(store.FindCallersOptions{
+		Name:   rec.Name,
+		Target: &rec,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].CalleeName != "Available" {
+		t.Fatalf("method callers = %+v", hits)
 	}
 }

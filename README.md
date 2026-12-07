@@ -8,28 +8,33 @@
 
 **litos-mcp** is a single Go binary (MCP stdio + CLI) that indexes your repo into a local SQLite cache so agents find and read code structurally—without the grep → whole-file → grep loop. No cloud API, no embeddings, no telemetry.
 
-## Claude Code A/B benchmark
+## Real-World Benchmarks (Claude Code · Cursor · Google Antigravity)
 
-Head-to-head on pinned open-source repos (`cobra`, `chi`, `litos-mcp`): stock Claude Code tools vs the same prompts with **litos-mcp** MCP + workflow hints.
+<!-- BENCHMARK_TABLE_START -->
+| Agent Harness | Mode | Tool Calls | Peak Context Tokens | Wall Time | Verified Pass Rate |
+|---|---|---:|---:|---:|---:|
+| Claude Code | Stock | TBD | TBD | TBD | TBD |
+| Claude Code | + Litos MCP | TBD | TBD (_% saved_) | TBD (_×_) | TBD |
+| Cursor CLI | Stock | TBD | TBD | TBD | TBD |
+| Cursor CLI | + Litos MCP | TBD | TBD | TBD | TBD |
+| Google Antigravity | Stock | TBD | TBD | TBD | TBD |
+| Google Antigravity | + Litos MCP | TBD | TBD | TBD | TBD |
+<!-- BENCHMARK_TABLE_END -->
 
-| Metric | Stock harness | + litos-mcp |
-|--------|--------------:|------------:|
-| Assistant turns | _run bench_ | _run bench_ |
-| Uncached input tokens | _run bench_ | _run bench_ |
-| Cache-read input tokens | _run bench_ | _run bench_ |
-| Wall-clock latency | _run bench_ | _run bench_ |
-| Task pass rate | _run bench_ | _run bench_ |
+Provenance: [caddyserver/caddy](https://github.com/caddyserver/caddy) (~122k LOC), real historical commits — full SHAs, CLI/model versions, and reproduce command in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
-Reproduce (requires Claude Code CLI + API access; treesitter build recommended for treatment):
+### Stock Grep/Read loop vs Litos (illustrative trace)
+
+❌ Stock: Grep → Read whole file → Grep → Read → …  
+✅ + Litos: search_code_skeleton → read_symbol → find_callers → check_file (map_directory only if unfamiliar)
 
 ```bash
 CGO_ENABLED=1 go build -tags treesitter -o bin/litos-mcp ./cmd/litos-mcp
-go run ./cmd/litos-bench --manifest bench/tasks.json --agent claude --out bench/results --litos-bin ./bin/litos-mcp
+python3 benchmarks/run_ab.py --agents claude,cursor,agy --runs 3 \
+  --litos-bin ./bin/litos-mcp --update-readme
 ```
 
-Writes `bench/results/latest.json` and a copy-pasteable `bench/results/SUMMARY.md`. Stream-json parsing is unit-tested offline in CI (`internal/bench`); live runs are opt-in.
-
-Task types: **caller impact**, **subsystem onboarding**, **seeded bug fix** (patch + `go test` grade). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#benchmark-methodology).
+See [benchmarks/README.md](benchmarks/README.md). Offline CI stays on `go test ./internal/eval/...` and Claude stream-json fixtures in `go test ./internal/bench/...`. Methodology: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#benchmark-methodology).
 
 ## Quick install
 
@@ -97,7 +102,27 @@ Or: `claude mcp add --scope project litos-mcp -- litos-mcp serve`
 }
 ```
 
-### Antigravity / other MCP hosts
+### Google Antigravity
+
+Prefer a workspace MCP file (loaded with the project):
+
+`.agents/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "litos-mcp": {
+      "command": "litos-mcp",
+      "args": ["serve"],
+      "cwd": "."
+    }
+  }
+}
+```
+
+Global alternative: `~/.gemini/config/mcp_config.json` (same stdio shape). Place canonical discovery instructions in workspace `GEMINI.md` and/or `AGENTS.md` — copy the loop from [`.cursor/rules/litos-code-discovery.mdc`](.cursor/rules/litos-code-discovery.mdc) (templates also under [`benchmarks/rules/`](benchmarks/rules/)).
+
+### Other MCP hosts
 
 Same stdio pattern: command `litos-mcp`, args `["serve"]`, working directory = repo root.
 
@@ -132,11 +157,11 @@ src/billing/billing.go#function#ProcessPayment L56-82 | func ProcessPayment(...)
 
 | Tool | Role |
 |------|------|
-| `search_code_skeleton` | FTS / exact / contains; signatures; `include_tests` |
-| `outline_file` | All `symbol_id`s in one file |
-| `read_symbol` | `symbol_id` or `symbol_ids` (max 10); `include_callers` / `include_callees` |
-| `find_callers` | Name or `symbol_id`; qualifier-ranked |
-| `map_directory` | Defs + outgoing calls under a prefix |
+| `search_code_skeleton` | FTS / exact / contains; optional `dir`; signatures; `include_tests` |
+| `outline_file` | All `symbol_id`s in `file_path` or batched `file_paths` |
+| `read_symbol` | `symbol_id` or `symbol_ids` (max 10); `include_callers` defaults true (≤5 compact); `include_callees` |
+| `find_callers` | `name`/`names` or `symbol_id`/`symbol_ids`; qualifier-ranked |
+| `map_directory` | Fair defs + compact top-callee summary (tests excluded by default) |
 | `diff_impact` | Git hunks → symbols + callers |
 | `check_file` | Tree-sitter syntax (treesitter builds only) |
 | `reindex_index` | Emergency full rebuild (normal edits / `git pull` / checkout are auto-synced) |
@@ -151,7 +176,7 @@ Also: resource `litos://index/status`, prompt `code_discovery_workflow`.
 | `litos-mcp init [--root PATH]` | Build / refresh `.lcn_cache.db` |
 | `litos-mcp clean [--reindex]` | Delete cache (optional rebuild) |
 | `litos-mcp serve` | MCP stdio + hydration + watcher |
-| `litos-mcp search QUERY [--json]` | Keyword / name search |
+| `litos-mcp search QUERY [--dir DIR] [--json]` | Keyword / name search (optional dir prefix) |
 | `litos-mcp outline FILE [--json]` | File symbols |
 | `litos-mcp read-symbol ID [ID2…] [--callers] [--callees] [--json]` | Batch symbol reads |
 | `litos-mcp find-callers NAME [--json]` | Caller lookup |
@@ -164,12 +189,13 @@ Query commands accept `[--root PATH]`. Status on stderr; `--json` on stdout.
 
 ## Agent workflow
 
-1. `map_directory` for a package sketch  
-2. `search_code_skeleton` (filter by `signature`)  
-3. `read_symbol` with `symbol_ids` + `include_callers`  
-4. `diff_impact` before commit / on PR  
-5. `check_file` after edits (treesitter)  
-6. Grep only for literal / regex the index does not cover  
+1. Fire independent Litos calls in parallel when possible  
+2. `search_code_skeleton` with `dir` when known; skip `map_directory` if search already found the files/symbols  
+3. `read_symbol` with `symbol_ids` (callers on by default) for large files; direct read OK for small files
+4. `find_callers` with batch `names` / `symbol_ids` when auditing multiple callees (litos has no grep tool)
+5. `map_directory` only for unfamiliar packages when keyword search is not applicable  
+6. `diff_impact` before commit / on PR; `check_file` after edits (treesitter)  
+7. Grep only for literal / regex the index does not cover  
 
 Cursor rule template: [`.cursor/rules/litos-code-discovery.mdc`](.cursor/rules/litos-code-discovery.mdc). Prefer a project `CLAUDE.md` with the same loop for Claude Code.
 
@@ -188,8 +214,11 @@ CGO_ENABLED=0 go test ./... -count=1
 CGO_ENABLED=1 go test -tags=treesitter ./... -count=1
 go test -bench=BenchmarkFixtureSearch -benchtime=100ms ./internal/testutil/...
 go test ./internal/eval/...          # deterministic offline eval
-go test ./internal/bench/...         # stream-json parser + dry-run suite
+go test ./internal/bench/...         # Claude stream-json parser fixtures
+python3 benchmarks/run_ab.py --dry-run --litos-bin ./bin/litos-mcp   # multi-harness dry-run
 ```
+
+Live multi-agent A/B (Claude / Cursor / Antigravity): `python3 benchmarks/run_ab.py …` — see [benchmarks/README.md](benchmarks/README.md). Legacy Claude-only runner: `go run ./cmd/litos-bench …`.
 
 Fixture expectations: `testdata/metrics.json`. Eval tasks: `testdata/eval/tasks.json`.
 

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/stubbies/litos-mcp/internal/query"
@@ -49,9 +50,11 @@ func FormatOutlineEntries(entries []store.OutlineEntry) string {
 }
 
 func writeSymbolLine(b *strings.Builder, symbolID string, start, end int, signature string) {
-	fmt.Fprintf(b, "%s L%d-%d", symbolID, start, end)
+	// Bracket the copy-pasteable symbol_id so line ranges cannot visually merge into it
+	// (LLMs previously copied "...Name|L391-581" from "id | L391-581" formatting).
+	fmt.Fprintf(b, "[%s] L%d-%d", symbolID, start, end)
 	if signature != "" {
-		fmt.Fprintf(b, " | %s", signature)
+		fmt.Fprintf(b, ": %s", signature)
 	}
 	b.WriteByte('\n')
 }
@@ -74,6 +77,34 @@ func FormatCallers(calleeName string, hits []store.CallerHit) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// FormatCallersBatch renders multi-callee find_callers results.
+func FormatCallersBatch(results []query.FindCallersResult) string {
+	var b strings.Builder
+	for i, r := range results {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(FormatCallers(r.CalleeName, r.Hits))
+	}
+	return b.String()
+}
+
+// FormatOutlineBatches renders multi-file outline_file results.
+func FormatOutlineBatches(paths []string, batches [][]store.OutlineEntry) string {
+	var b strings.Builder
+	for i, entries := range batches {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if len(entries) == 0 && i < len(paths) {
+			fmt.Fprintf(&b, "# %s\nno symbols", paths[i])
+			continue
+		}
+		b.WriteString(FormatOutlineEntries(entries))
+	}
+	return b.String()
+}
+
 // FormatDirectoryMap renders a directory architecture sketch as compact text.
 func FormatDirectoryMap(result store.DirectoryMap) string {
 	var b strings.Builder
@@ -84,9 +115,24 @@ func FormatDirectoryMap(result store.DirectoryMap) string {
 			writeSymbolLine(&b, d.SymbolID, d.StartLine, d.EndLine, d.Signature)
 		}
 	}
+	if len(result.OmittedByFile) > 0 {
+		b.WriteString("omitted:\n")
+		files := make([]string, 0, len(result.OmittedByFile))
+		for fp := range result.OmittedByFile {
+			files = append(files, fp)
+		}
+		sort.Strings(files)
+		for _, fp := range files {
+			fmt.Fprintf(&b, "%s %d\n", fp, result.OmittedByFile[fp])
+		}
+	}
 	if len(result.OutgoingCalls) > 0 {
 		b.WriteString("calls:\n")
 		for _, c := range result.OutgoingCalls {
+			if c.Count > 0 && c.FilePath == "" {
+				fmt.Fprintf(&b, "%s %d\n", c.CalleeName, c.Count)
+				continue
+			}
 			enclosing := c.EnclosingSymbolID
 			if enclosing == "" {
 				enclosing = "-"
@@ -119,12 +165,13 @@ func FormatSymbolSlices(slices []query.SymbolSlice) string {
 			b.WriteByte('\n')
 		}
 		if s.Callers != nil {
-			fmt.Fprintf(&b, "callers (%d):", len(s.Callers))
-			if len(s.Callers) == 0 {
+			callers := compactCallerHits(s.Callers, 5)
+			fmt.Fprintf(&b, "callers (%d):", len(callers))
+			if len(callers) == 0 {
 				b.WriteByte('\n')
 			} else {
 				b.WriteByte(' ')
-				for i, h := range s.Callers {
+				for i, h := range callers {
 					if i > 0 {
 						b.WriteString("; ")
 					}
@@ -164,6 +211,33 @@ func uniqueCalleeNames(calls []store.OutgoingCallEntry) []string {
 		names = append(names, c.CalleeName)
 	}
 	return names
+}
+
+// compactCallerHits keeps up to max non-test caller refs for read_symbol summaries.
+func compactCallerHits(hits []store.CallerHit, max int) []store.CallerHit {
+	if max <= 0 {
+		max = 5
+	}
+	out := make([]store.CallerHit, 0, max)
+	for _, h := range hits {
+		if h.FileClass != store.FileClassProd {
+			continue
+		}
+		out = append(out, h)
+		if len(out) >= max {
+			break
+		}
+	}
+	// If everything was tests, still surface a tiny sample so the field isn't empty.
+	if len(out) == 0 {
+		for _, h := range hits {
+			out = append(out, h)
+			if len(out) >= max {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // FormatCheckFile renders a syntax check result as compact text.

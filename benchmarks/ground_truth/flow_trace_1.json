@@ -1,0 +1,34 @@
+{
+  "id": "flow_trace_1",
+  "subsystem": "modules/caddyhttp/reverseproxy",
+  "prompt": "Trace the subsystem flow (read-only) for active health failure handling in Caddy's reverse proxy: starting from an active health check failure, how upstream availability state is updated, and how that state influences load balancer host selection. List the key structs, methods, and files involved. Do not modify files.",
+  "required": [
+    {
+      "file": "modules/caddyhttp/reverseproxy/healthchecks.go",
+      "method": "doActiveHealthCheck"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/healthchecks.go",
+      "struct": "ActiveHealthChecks"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/hosts.go",
+      "struct": "Upstream"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/hosts.go",
+      "method": "Available"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/hosts.go",
+      "method": "healthy"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/reverseproxy.go",
+      "struct": "LoadBalancing"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/selectionpolicies.go"
+    }
+  ]
+}

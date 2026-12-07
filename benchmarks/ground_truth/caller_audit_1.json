@@ -1,0 +1,36 @@
+{
+  "id": "caller_audit_1",
+  "callee": "Available",
+  "callee_file": "modules/caddyhttp/reverseproxy/hosts.go",
+  "prompt": "In this Caddy tree (read-only), find production (non-test) callers of the `Available` method on reverse-proxy upstreams/hosts (availability used by load-balancer selection). For each caller, report the file path and the enclosing function or method. Do not modify files.",
+  "exclude": [
+    "*_test.go"
+  ],
+  "required": [
+    {
+      "file": "modules/caddyhttp/reverseproxy/selectionpolicies.go",
+      "enclosing_symbol": "Select",
+      "enclosing_scope": "WeightedRoundRobinSelection"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/selectionpolicies.go",
+      "enclosing_symbol": "Select",
+      "enclosing_scope": "RandomChoiceSelection"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/selectionpolicies.go",
+      "enclosing_symbol": "Select",
+      "enclosing_scope": "RoundRobinSelection"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/selectionpolicies.go",
+      "enclosing_symbol": "Select",
+      "enclosing_scope": "CookieHashSelection"
+    },
+    {
+      "file": "modules/caddyhttp/reverseproxy/selectionpolicies.go",
+      "enclosing_symbol": "selectRandomHost"
+    }
+  ],
+  "min_required_matches": 3
+}

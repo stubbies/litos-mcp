@@ -1,0 +1,29 @@
+{
+  "repo": {
+    "name": "caddy",
+    "url": "https://github.com/caddyserver/caddy.git",
+    "approx_loc": 122475,
+    "release_tag": "v2.11.9",
+    "release_sha": "0d98caea58f794f88e709b1bef2880996a471bca"
+  },
+  "models": {
+    "claude": "",
+    "cursor": "composer-2.5",
+    "agy": ""
+  },
+  "tasks": [
+    {
+      "id": "caddy-caller-audit-1",
+      "kind": "caller_audit",
+      "base_commit": "0d98caea58f794f88e709b1bef2880996a471bca",
+      "prompt": "In this Caddy tree (read-only), find production (non-test) callers of the `Available` method on reverse-proxy upstreams/hosts (availability used by load-balancer selection). For each caller, report the file path and the enclosing function or method. Do not modify files.",
+      "verification": {
+        "ground_truth": "ground_truth/caller_audit_1.json"
+      },
+      "provenance": {
+        "release_tag": "v2.11.9",
+        "callee": "Available"
+      }
+    }
+  ]
+}

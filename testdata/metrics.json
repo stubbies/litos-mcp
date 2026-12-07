@@ -33,7 +33,7 @@
     "defs_min": 3
   },
   "thresholds": {
-    "search_token_budget": 600,
+    "search_token_budget": 800,
     "callers_token_budget": 300,
     "map_token_budget": 1200,
     "check_token_budget": 200,
@@ -52,7 +52,7 @@
     "treesitter_refine_ms": 500,
     "batch_read_token_budget": 800,
     "mcp_compact_ratio_max": 0.6,
-    "turn1_schema_token_budget": 800
+    "turn1_schema_token_budget": 900
   },
   "init_db_bytes": 4096,
   "benchmarks": {

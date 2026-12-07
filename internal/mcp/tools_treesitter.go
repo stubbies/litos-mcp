@@ -10,5 +10,6 @@ func registerCheckFileTool(server *mcpsdk.Server, env *toolEnv) {
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "check_file",
 		Description: checkFileToolDescription,
+		InputSchema: inputSchemaFor[checkFileInput](),
 	}, env.handleCheckFile)
 }

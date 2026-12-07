@@ -1,0 +1,46 @@
+{
+  "repo": {
+    "name": "caddy",
+    "url": "https://github.com/caddyserver/caddy.git",
+    "approx_loc": 122475,
+    "release_tag": "v2.11.9",
+    "release_sha": "0d98caea58f794f88e709b1bef2880996a471bca"
+  },
+  "models": {
+    "claude": "",
+    "cursor": "composer-2.5",
+    "agy": ""
+  },
+  "tasks": [
+    {
+      "id": "caddy-bugfix-1",
+      "kind": "bugfix",
+      "base_commit": "16618f454ca6f78f37dfd85a90573d8ffd43c1c8",
+      "fix_commit": "edcdfa0ed88f7dcc1c53720d25218fde9d63eb1e",
+      "prompt": "A regression or bug was reported in this Caddy codebase. Symptom: clearing a handler read deadline installs read_body as a hard deadline, truncating responses of requests longer than read_body (regression from #8284). Locate the root cause and fix the production code so the existing tests pass. Do not rewrite unrelated packages. Do not mention or assume specific file names from this prompt \u2014 discover them yourself.",
+      "verification": {
+        "test_paths_from_fix": [
+          "modules/caddyhttp/idletimeout_test.go",
+          "modules/caddyhttp/server_test.go"
+        ],
+        "go_test": [
+          "go",
+          "test",
+          "./modules/caddyhttp",
+          "-run",
+          "^TestIdleTimeoutReaderTerminalBodyDropsHardDeadline$",
+          "-count",
+          "1"
+        ]
+      },
+      "provenance": {
+        "subject": "fix: v2.11.9: clearing a handler read deadline installs read_body as a hard deadline, truncating responses of requests longer than read_body (regression from #8284) (#8400)",
+        "url": "https://github.com/caddyserver/caddy/commit/edcdfa0ed88f7dcc1c53720d25218fde9d63eb1e",
+        "prod_files": [
+          "modules/caddyhttp/idletimeout.go",
+          "modules/caddyhttp/server.go"
+        ]
+      }
+    }
+  ]
+}

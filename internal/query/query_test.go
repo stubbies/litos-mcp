@@ -49,11 +49,12 @@ func TestSearch_ProcessPayment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 1 {
-		t.Fatalf("len(hits) = %d, want 1", len(hits))
+	if len(hits) < 1 {
+		t.Fatalf("len(hits) = %d, want >= 1", len(hits))
 	}
+	// Definition ranks above symbols that merely call ProcessPayment (callees FTS).
 	if hits[0].Symbol != "ProcessPayment" {
-		t.Fatalf("symbol = %q, want ProcessPayment", hits[0].Symbol)
+		t.Fatalf("top symbol = %q, want ProcessPayment; hits=%+v", hits[0].Symbol, hits)
 	}
 }
 
@@ -285,5 +286,54 @@ func TestMapDirectory_MissingDir(t *testing.T) {
 	_, err := query.MapDirectory(ctx, st, coord, query.MapDirectoryOpts{})
 	if err == nil {
 		t.Fatal("expected error for missing dir")
+	}
+}
+
+func TestFindCallers_BatchAndScopedName(t *testing.T) {
+	ctx, st, _, coord, cleanup := setupQueryFixture(t)
+	defer cleanup()
+
+	batch, err := query.FindCallersBatch(ctx, st, coord, query.FindCallersOpts{
+		Names: []string{"ProcessPayment", "NobodyCallsThis"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(batch.Results))
+	}
+	if len(batch.Results[0].Hits) < 1 {
+		t.Fatalf("ProcessPayment should have callers")
+	}
+
+	// Scoped display name should reduce to bare method/func identifier.
+	result, err := query.FindCallers(ctx, st, coord, query.FindCallersOpts{
+		Name: "Billing.ProcessPayment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.CalleeName != "ProcessPayment" {
+		t.Fatalf("callee = %q, want ProcessPayment", result.CalleeName)
+	}
+
+	// names + symbol_ids for the same bare callee must not duplicate results.
+	id := "src/billing/billing.go#function#ProcessPayment"
+	deduped, err := query.FindCallersBatch(ctx, st, coord, query.FindCallersOpts{
+		Names:     []string{"ProcessPayment", "RefundPayment"},
+		SymbolIDs: []string{id},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]int{}
+	for _, r := range deduped.Results {
+		names[r.CalleeName]++
+	}
+	if names["ProcessPayment"] != 1 {
+		t.Fatalf("ProcessPayment duplicated: %+v", names)
+	}
+	if names["RefundPayment"] != 1 {
+		t.Fatalf("RefundPayment missing/duplicated: %+v", names)
 	}
 }

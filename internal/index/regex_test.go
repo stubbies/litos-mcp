@@ -59,6 +59,69 @@ type Ledger interface {
 	}
 }
 
+func TestRegexExtractor_goConstVar(t *testing.T) {
+	root := t.TempDir()
+	content := `package hosts
+
+const dialInfoCtxKey = "reverse_proxy.dial_info"
+
+var maxRetries = 3
+
+func load() {
+	var req string
+	_ = req
+}
+`
+	if err := os.WriteFile(filepath.Join(root, "hosts.go"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symbols, err := NewRegexExtractor().Extract(context.Background(), root, []string{"hosts.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]string{}
+	for _, sym := range symbols {
+		kinds[sym.Name] = sym.Kind
+	}
+	if kinds["dialInfoCtxKey"] != "constant" {
+		t.Fatalf("dialInfoCtxKey kind=%q symbols=%+v", kinds["dialInfoCtxKey"], symbols)
+	}
+	if kinds["maxRetries"] != "variable" {
+		t.Fatalf("maxRetries kind=%q symbols=%+v", kinds["maxRetries"], symbols)
+	}
+	if _, ok := kinds["req"]; ok {
+		t.Fatalf("function-local var req should not be indexed: %+v", symbols)
+	}
+}
+
+func TestRegexExtractor_goUnnamedReceivers(t *testing.T) {
+	root := t.TempDir()
+	content := `package sel
+
+type FirstSelection struct{}
+
+func (FirstSelection) Select() {}
+func (*FirstSelection) Other() {}
+func (r FirstSelection) Named() {}
+`
+	if err := os.WriteFile(filepath.Join(root, "sel.go"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symbols, err := NewRegexExtractor().Extract(context.Background(), root, []string{"sel.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopes := map[string]string{}
+	for _, sym := range symbols {
+		scopes[sym.Name] = sym.Scope
+	}
+	for _, name := range []string{"Select", "Other", "Named"} {
+		if scopes[name] != "FirstSelection" {
+			t.Fatalf("%s scope=%q want FirstSelection; symbols=%+v", name, scopes[name], symbols)
+		}
+	}
+}
+
 func TestRegexExtractor_typescript(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "auth.ts")

@@ -2,7 +2,7 @@ package store
 
 // SchemaVersion is the PRAGMA user_version written by initSchema.
 // Bump monotonically when the on-disk schema or index semantics change.
-const SchemaVersion = 4
+const SchemaVersion = 6
 
 const schemaDDL = `
 CREATE TABLE IF NOT EXISTS files (
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   signature TEXT NOT NULL DEFAULT '',
   doc_comment TEXT NOT NULL DEFAULT '',
   name_tokens TEXT NOT NULL DEFAULT '',
+  callees TEXT NOT NULL DEFAULT '',
   file_class INTEGER NOT NULL DEFAULT 0
 );
 
@@ -64,6 +65,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
   doc_comment,
   file_path,
   kind,
+  callees,
   content='symbols',
   content_rowid='id',
   tokenize='unicode61'
@@ -78,25 +80,25 @@ CREATE TABLE IF NOT EXISTS meta (
 const triggerDDL = `
 DROP TRIGGER IF EXISTS symbols_ai;
 CREATE TRIGGER symbols_ai AFTER INSERT ON symbols BEGIN
-  INSERT INTO symbols_fts(rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind)
+  INSERT INTO symbols_fts(rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind, callees)
   VALUES (new.id, new.name, new.name_tokens, COALESCE(new.scope, ''), COALESCE(new.signature, ''),
-          COALESCE(new.doc_comment, ''), new.file_path, new.kind);
+          COALESCE(new.doc_comment, ''), new.file_path, new.kind, COALESCE(new.callees, ''));
 END;
 
 DROP TRIGGER IF EXISTS symbols_ad;
 CREATE TRIGGER symbols_ad AFTER DELETE ON symbols BEGIN
-  INSERT INTO symbols_fts(symbols_fts, rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind)
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind, callees)
   VALUES ('delete', old.id, old.name, old.name_tokens, COALESCE(old.scope, ''), COALESCE(old.signature, ''),
-          COALESCE(old.doc_comment, ''), old.file_path, old.kind);
+          COALESCE(old.doc_comment, ''), old.file_path, old.kind, COALESCE(old.callees, ''));
 END;
 
 DROP TRIGGER IF EXISTS symbols_au;
 CREATE TRIGGER symbols_au AFTER UPDATE ON symbols BEGIN
-  INSERT INTO symbols_fts(symbols_fts, rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind)
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind, callees)
   VALUES ('delete', old.id, old.name, old.name_tokens, COALESCE(old.scope, ''), COALESCE(old.signature, ''),
-          COALESCE(old.doc_comment, ''), old.file_path, old.kind);
-  INSERT INTO symbols_fts(rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind)
+          COALESCE(old.doc_comment, ''), old.file_path, old.kind, COALESCE(old.callees, ''));
+  INSERT INTO symbols_fts(rowid, name, name_tokens, scope, signature, doc_comment, file_path, kind, callees)
   VALUES (new.id, new.name, new.name_tokens, COALESCE(new.scope, ''), COALESCE(new.signature, ''),
-          COALESCE(new.doc_comment, ''), new.file_path, new.kind);
+          COALESCE(new.doc_comment, ''), new.file_path, new.kind, COALESCE(new.callees, ''));
 END;
 `

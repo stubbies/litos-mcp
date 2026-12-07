@@ -7,3 +7,11 @@
 /release-artifacts/
 /bench/.cache/
 /bench/results/
+/benchmarks/traces/**
+!/benchmarks/traces/.gitkeep
+/benchmarks/results/*.json
+/benchmarks/results/FALLBACK.md
+/benchmarks/.generated/*.json
+!/benchmarks/.generated/.gitkeep
+**/__pycache__/
+*.py[cod]

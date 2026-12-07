@@ -54,7 +54,7 @@ Canonical forms (line-independent):
 
 ## Schema lifecycle (`PRAGMA user_version`)
 
-`SchemaVersion` (currently **4**) is written on `initSchema`. On `store.Open`:
+`SchemaVersion` (currently **6**) is written on `initSchema`. On `store.Open`:
 
 - Missing / corrupt DB → create fresh schema
 - Existing tables with `user_version != SchemaVersion` → delete cache (+ WAL/SHM), rebuild, set `Store.Rebuilt()`
@@ -71,15 +71,17 @@ Canonical forms (line-independent):
 
 Query builder boosts compounds, e.g. `ProcessPayment` → `("ProcessPayment" OR ("process" "payment"))`.
 
+`callees` stores space-separated distinct outgoing callee names from `call_sites` (body-aware search: find functions by what they call).
+
 Rank:
 
 ```text
-ORDER BY (bm25(symbols_fts, 10.0, 5.0, 2.5, 1.5, 1.0, 1.5, 0.5) + (file_class * 2.5)) ASC
+ORDER BY (bm25(symbols_fts, 10.0, 5.0, 2.5, 1.5, 1.0, 1.5, 0.5, 0.5) + (file_class * 2.5)) ASC
 ```
 
-Column weights: name, name_tokens, scope, signature, doc_comment, file_path, kind.
+Column weights: name, name_tokens, scope, signature, doc_comment, file_path, kind, callees.
 
-`file_class`: `0` prod, `1` test/mock, `2` generated. Search / callers default to prod-only with zero-hit auto-retry including tests.
+`file_class`: `0` prod, `1` test/mock, `2` generated. Search defaults to prod-only (no auto-fallback into tests).
 
 ## Caller confidence
 
@@ -95,7 +97,7 @@ Order: `confidence DESC`, `file_class ASC`, path, line.
 
 ## MCP wire vs CLI JSON
 
-CLI `--json` remains structured `json.Marshal`. MCP tools emit file-grouped compact text with full copy-pasteable `symbol_id`s (typically ≤60% of JSON tokens). Turn-1 `tools/list` stays under ~800 `EstimateTokens` (`ceil(len/4)`); `check_file` is build-tag gated.
+CLI `--json` remains structured `json.Marshal`. MCP tools emit file-grouped compact text with full copy-pasteable `symbol_id`s (typically ≤60% of JSON tokens). Turn-1 `tools/list` stays under ~900 `EstimateTokens` (`ceil(len/4)`); `check_file` is build-tag gated. LLM arg aliases (`path_prefix`/`dir_path`→`dir`, `path`→`file_path`) are accepted via `UnmarshalJSON` while schemas keep `additionalProperties` open so hallucinated optionals like `max_depth` do not fail the call.
 
 ## Diff impact
 
@@ -103,13 +105,32 @@ CLI `--json` remains structured `json.Marshal`. MCP tools emit file-grouped comp
 
 ## Benchmark methodology
 
-Deterministic CI (`go test ./internal/eval/...`) stays offline and fast: fixture locate/trace/map, sub-token FTS, stale `symbol_id` recovery, batch `read_symbol`, compact-wire ratio, Turn-1 schema ceiling.
+Three complementary paths:
 
-Real A/B runs use `cmd/litos-bench`:
+### 1. Offline eval (CI)
+
+Deterministic CI (`go test ./internal/eval/...`) stays offline and fast: fixture locate/trace/map, sub-token FTS, stale `symbol_id` recovery, batch `read_symbol`, compact-wire ratio, Turn-1 schema ceiling. Tasks live in `testdata/eval/tasks.json`.
+
+### 2. Legacy Claude live runner
+
+`cmd/litos-bench` + `internal/bench` remain for Claude-only reproduce and **unit-tested** stream-json fixtures (`go test ./internal/bench/...`):
 
 1. Pin repos by URL + SHA into mirrored worktrees (`bench/tasks.json`)
 2. Run each task as **baseline** (empty MCP via `--strict-mcp-config`) and **treatment** (project `.mcp.json` → `litos-mcp serve` + `CLAUDE.md`)
-3. Parse Claude Code `--output-format stream-json` (prefer terminal `result.usage`; unit-tested against `internal/bench/testdata/*.jsonl`)
+3. Parse Claude Code `--output-format stream-json` (prefer terminal `result.usage`; fixtures under `internal/bench/testdata/*.jsonl`)
 4. Emit `bench/results/latest.json` + `SUMMARY.md`
 
 Seeded-bug tasks apply a deterministic patch and grade with a repo test command.
+
+### 3. Multi-harness suite (`benchmarks/`)
+
+Primary **README live showcase** path: Python 3 stdlib under [`benchmarks/`](../benchmarks/) (no third-party deps). Compares stock vs + Litos across **Claude Code**, **Cursor CLI** (`agent` / `cursor-agent`), and **Google Antigravity** (`agy`) on real [caddyserver/caddy](https://github.com/caddyserver/caddy) commits.
+
+1. Cache/checkout Caddy (`lib/git_repo.py`); per trial hard-reset to `base_commit`, then `litos-mcp init --root`
+2. Task kinds in `benchmarks/tasks.json`: bugfix / cross-package refactor (apply fix-commit tests + `go test`), caller audit / flow trace (grade vs `ground_truth/*.json`)
+3. Adapters prepare stock vs treatment MCP + rules from `benchmarks/rules/` (canonical copy of the Cursor discovery loop / MCP `code_discovery_workflow`)
+4. Parse each CLI’s NDJSON into unified trial metrics (`lib/telemetry.py`); peak context normalized per harness (Claude: input+cache create+cache read; Cursor: input+cache write+cache read; agy: input+cache read)
+5. Median over `--runs`; write `results/results.json`, `RESULTS.md`, optional `FALLBACK.md`; `--update-readme` rewrites only the `<!-- BENCHMARK_TABLE_* -->` block in the root README
+6. Safety: `ConfigGuard` snapshots/restores `~/.gemini/config/mcp_config.json` on every exit path; harness files quarantined before grading
+
+Reproduce: `python3 benchmarks/run_ab.py --agents claude,cursor,agy --runs 3 --litos-bin ./bin/litos-mcp --update-readme`. Details: [benchmarks/README.md](../benchmarks/README.md), [benchmarks/RESULTS.md](../benchmarks/RESULTS.md).

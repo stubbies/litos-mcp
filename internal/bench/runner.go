@@ -297,12 +297,15 @@ func writeTreatmentConfig(workDir, litosBin string) error {
 	}
 	claudeMD := `# Code discovery with litos-mcp
 
-Prefer litos-mcp MCP tools over Grep/Glob/Read for discovery:
+Prefer litos-mcp MCP tools over Grep/Glob/Read for discovery.
+litos-mcp has no grep tool—never call litos-mcp-grep; use find_callers or search_code_skeleton.
+Batch aggressively: Round 1 search+find_callers; Round 2 read_symbol(symbol_ids) up to 20 (callers opt-in).
+Stop early (≤4 rounds): answer once primary defs + core interface + 1–2 implementations are verified.
 
 1. map_directory for subsystem sketches
 2. search_code_skeleton for keyword / name discovery (filter by signature)
 3. outline_file for known files
-4. read_symbol with symbol_ids + include_callers for batched fetches
+4. read_symbol with up to 20 symbol_ids (optional include_callers)
 5. find_callers / diff_impact for blast radius
 6. check_file after edits (tree-sitter builds)
 

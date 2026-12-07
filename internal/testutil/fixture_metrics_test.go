@@ -124,10 +124,11 @@ func TestSearch_ExactHit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 1 {
-		t.Fatalf("ProcessPayment hits = %d, want 1", len(hits))
+	if len(hits) < 1 {
+		t.Fatalf("ProcessPayment hits = %d, want >= 1", len(hits))
 	}
 	want := m.Search.ProcessPayment
+	// Definition ranks above symbols that only call ProcessPayment (callees FTS).
 	if hits[0].FilePath != want.FilePath {
 		t.Fatalf("file_path = %q, want %q", hits[0].FilePath, want.FilePath)
 	}

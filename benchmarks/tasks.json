@@ -1,0 +1,103 @@
+{
+  "repo": {
+    "name": "caddy",
+    "url": "https://github.com/caddyserver/caddy.git",
+    "approx_loc": 122475,
+    "release_tag": "v2.11.9",
+    "release_sha": "0d98caea58f794f88e709b1bef2880996a471bca"
+  },
+  "models": {
+    "claude": "",
+    "cursor": "composer-2.5",
+    "agy": ""
+  },
+  "tasks": [
+    {
+      "id": "caddy-bugfix-1",
+      "kind": "bugfix",
+      "base_commit": "16618f454ca6f78f37dfd85a90573d8ffd43c1c8",
+      "fix_commit": "edcdfa0ed88f7dcc1c53720d25218fde9d63eb1e",
+      "prompt": "A regression or bug was reported in this Caddy codebase. Symptom: clearing a handler read deadline installs read_body as a hard deadline, truncating responses of requests longer than read_body (regression from #8284). Locate the root cause and fix the production code so the existing tests pass. Do not rewrite unrelated packages. Do not mention or assume specific file names from this prompt \u2014 discover them yourself.",
+      "verification": {
+        "test_paths_from_fix": [
+          "modules/caddyhttp/idletimeout_test.go",
+          "modules/caddyhttp/server_test.go"
+        ],
+        "go_test": [
+          "go",
+          "test",
+          "./modules/caddyhttp",
+          "-run",
+          "^TestIdleTimeoutReaderTerminalBodyDropsHardDeadline$",
+          "-count",
+          "1"
+        ]
+      },
+      "provenance": {
+        "subject": "fix: v2.11.9: clearing a handler read deadline installs read_body as a hard deadline, truncating responses of requests longer than read_body (regression from #8284) (#8400)",
+        "url": "https://github.com/caddyserver/caddy/commit/edcdfa0ed88f7dcc1c53720d25218fde9d63eb1e",
+        "prod_files": [
+          "modules/caddyhttp/idletimeout.go",
+          "modules/caddyhttp/server.go"
+        ]
+      }
+    },
+    {
+      "id": "caddy-refactor-1",
+      "kind": "refactor",
+      "base_commit": "f89626aa55e11f4a29a00b735c7a0de3a9a2ef47",
+      "fix_commit": "bbea66f2ecec7907d09243801362546b84003706",
+      "prompt": "Perform a cross-package refactor in this Caddy repository that updates a shared API or helper used by multiple packages, keeping behavior equivalent. Guidance from the historical change intent (do not treat as a file checklist): reverseproxy: reduce lock contention in dynamic SRV and A upstreams (#7949). Update all necessary call sites so `go test` for the affected packages passes. Avoid drive-by refactors outside the needed blast radius.",
+      "verification": {
+        "go_test": [
+          "go",
+          "test",
+          "./modules/caddyhttp/reverseproxy",
+          "./modules/internal/network",
+          "-count",
+          "1"
+        ],
+        "expect_files_changed_min": 2
+      },
+      "provenance": {
+        "subject": "reverseproxy: reduce lock contention in dynamic SRV and A upstreams (#7949)",
+        "url": "https://github.com/caddyserver/caddy/commit/bbea66f2ecec7907d09243801362546b84003706",
+        "prod_files": [
+          "modules/caddyhttp/reverseproxy/upstreams.go",
+          "modules/internal/network/cache.go",
+          "modules/internal/network/dynamicupstreams.go"
+        ],
+        "packages": [
+          "modules/caddyhttp/reverseproxy",
+          "modules/internal/network"
+        ]
+      }
+    },
+    {
+      "id": "caddy-caller-audit-1",
+      "kind": "caller_audit",
+      "base_commit": "0d98caea58f794f88e709b1bef2880996a471bca",
+      "prompt": "In this Caddy tree (read-only), find production (non-test) callers of the `Available` method on reverse-proxy upstreams/hosts (availability used by load-balancer selection). For each caller, report the file path and the enclosing function or method. Do not modify files.",
+      "verification": {
+        "ground_truth": "ground_truth/caller_audit_1.json"
+      },
+      "provenance": {
+        "release_tag": "v2.11.9",
+        "callee": "Available"
+      }
+    },
+    {
+      "id": "caddy-flow-trace-1",
+      "kind": "flow_trace",
+      "base_commit": "0d98caea58f794f88e709b1bef2880996a471bca",
+      "prompt": "Trace the subsystem flow (read-only) for active health failure handling in Caddy's reverse proxy: starting from an active health check failure, how upstream availability state is updated, and how that state influences load balancer host selection. List the key structs, methods, and files involved. Do not modify files.",
+      "verification": {
+        "ground_truth": "ground_truth/flow_trace_1.json"
+      },
+      "provenance": {
+        "release_tag": "v2.11.9",
+        "subsystem": "modules/caddyhttp/reverseproxy"
+      }
+    }
+  ]
+}

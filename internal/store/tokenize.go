@@ -91,25 +91,84 @@ func NameTokensFor(name, scope string) string {
 	return strings.Join(parts, " ")
 }
 
+// StripIdentPunctuation removes punctuation LLMs often wrap around identifiers
+// (leading ".", trailing "()", "[]", quotes, FTS5 metacharacters) so MATCH stays clean.
+func StripIdentPunctuation(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return ""
+	}
+	tok = strings.Trim(tok, "`\"'")
+	tok = strings.TrimLeft(tok, ".")
+	for {
+		switch {
+		case strings.HasSuffix(tok, "()"), strings.HasSuffix(tok, "[]"):
+			tok = strings.TrimSpace(tok[:len(tok)-2])
+		case strings.HasSuffix(tok, "(") || strings.HasSuffix(tok, ")"):
+			tok = strings.TrimSpace(tok[:len(tok)-1])
+		default:
+			// Drop residual FTS5 operator/punctuation characters inside the token.
+			var b strings.Builder
+			b.Grow(len(tok))
+			for _, r := range tok {
+				switch r {
+				case '"', '*', '^', '(', ')', '{', '}', '[', ']', ':', '~':
+					continue
+				default:
+					b.WriteRune(r)
+				}
+			}
+			return strings.TrimSpace(b.String())
+		}
+	}
+}
+
+// SplitSearchTerms splits a query on whitespace, commas, or "|" into identifier
+// terms with punctuation stripped. Empty terms are dropped.
+func SplitSearchTerms(query string) []string {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil
+	}
+	replacer := strings.NewReplacer(",", " ", "|", " ", ";", " ")
+	raw := strings.Fields(replacer.Replace(query))
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, tok := range raw {
+		tok = StripIdentPunctuation(tok)
+		if tok == "" {
+			continue
+		}
+		if _, ok := seen[tok]; ok {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	return out
+}
+
 // BuildFTSQuery builds an FTS5 MATCH expression with compound-identifier boost.
 // A camelCase token like ProcessPayment becomes:
 //
 //	("ProcessPayment" OR ("process" "payment"))
 //
 // so exact name matches rank highest while sub-token recall still works via name_tokens.
+// Tokens are punctuation-stripped (".Available()" → "Available") before matching.
 func BuildFTSQuery(query string, matchMode string) string {
-	query = strings.TrimSpace(query)
-	if query == "" {
+	tokens := SplitSearchTerms(query)
+	if len(tokens) == 0 {
 		return `""`
 	}
 
-	tokens := strings.Fields(query)
 	parts := make([]string, 0, len(tokens))
 	for _, tok := range tokens {
 		parts = append(parts, buildFTSTokenClause(tok))
 	}
 
-	sep := " "
+	// FTS5 requires an explicit AND/OR between a parenthesized group and the next
+	// term. Implicit whitespace AND fails with: syntax error near ""Token"".
+	sep := " AND "
 	if normalizeMatchMode(matchMode) == "or" {
 		sep = " OR "
 	}

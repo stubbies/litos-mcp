@@ -3,10 +3,14 @@ package store
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 )
+
+// Trailing " L12-34" that LLMs often copy from compact search/outline lines.
+var symbolIDLineRangeSuffix = regexp.MustCompile(`\s+L\d+(-\d+)?\s*$`)
 
 var (
 	// ErrInvalidSymbolID indicates a symbol_id string could not be parsed.
@@ -29,6 +33,7 @@ type SymbolRecord struct {
 	Signature  string
 	DocComment string
 	NameTokens string // space-separated sub-tokens; computed at upsert when empty
+	Callees    string // space-separated distinct outgoing callee names (FTS body-aware search)
 	FileClass  int    // FileClassProd / FileClassTest / FileClassGenerated
 }
 
@@ -53,10 +58,35 @@ func FormatSymbolID(rec SymbolRecord) string {
 	return id
 }
 
+// NormalizeSymbolIDInput strips LLM copy-paste junk from compact tool output
+// (brackets, "|L391-581", " | L391-581 | sig", trailing line ranges).
+func NormalizeSymbolIDInput(id string) string {
+	id = strings.TrimSpace(id)
+	id = strings.Trim(id, "`\"'")
+	if strings.HasPrefix(id, "[") {
+		if end := strings.Index(id, "]"); end > 0 {
+			id = id[1:end]
+		}
+	}
+	id = strings.TrimSpace(strings.TrimPrefix(id, "id:"))
+	// Pipe suffixes with or without spaces: "|L391-581", " | L391-581 | sig".
+	if i := strings.Index(id, "|"); i >= 0 {
+		id = strings.TrimSpace(id[:i])
+	}
+	if i := strings.Index(id, " (L"); i >= 0 {
+		id = strings.TrimSpace(id[:i])
+	}
+	if loc := symbolIDLineRangeSuffix.FindStringIndex(id); loc != nil {
+		id = strings.TrimSpace(id[:loc[0]])
+	}
+	return strings.TrimSpace(id)
+}
+
 // ParseSymbolID parses a symbol ID produced by FormatSymbolID, including legacy
 // 4-part {file_path}#{kind}#{name}#{start_line} IDs. Parsing is right-anchored so
 // file paths may contain '#'; symbol names must not.
 func ParseSymbolID(id string) (SymbolRecord, error) {
+	id = NormalizeSymbolIDInput(id)
 	if id == "" {
 		return SymbolRecord{}, fmt.Errorf("%w: empty id", ErrInvalidSymbolID)
 	}
@@ -218,19 +248,23 @@ type SearchHit struct {
 	EndLine   int    `json:"end_line"`
 	Scope     string `json:"scope"`
 	Signature string `json:"signature,omitempty"`
+	Callees   string `json:"callees,omitempty"`
 	MatchedIn string `json:"matched_in"`
 }
 
 // SearchOptions configures search behavior.
 type SearchOptions struct {
 	// MatchMode is "and" (default) or "or" for multi-token FTS queries.
+	// When "and" (or default) yields zero hits on a multi-term query, SearchWithOptions
+	// automatically retries with OR + BM25 ranking in the same call.
 	MatchMode string
 	// NameMatch selects symbol name lookup instead of FTS when set to "exact" or "contains".
-	// When set, Query is treated as a symbol name (case-sensitive for exact).
+	// Multi-term queries (whitespace/comma/|) match ANY term (OR) and rank by term coverage.
 	NameMatch string
 	// IncludeTests includes test/mock/generated files (file_class != prod). Default false.
 	IncludeTests bool
-	// Dir, when set to a test/mock directory, auto-enables IncludeTests.
+	// Dir, when set, restricts hits to that repo-relative path prefix (file or directory).
+	// Test/mock directories also auto-enable IncludeTests.
 	Dir string
 }
 
@@ -243,16 +277,16 @@ type FileMeta struct {
 
 // CallSiteRecord is a callee invocation extracted from a source file.
 type CallSiteRecord struct {
-	CalleeName         string
-	FilePath           string
-	Line               int
-	Col                int
-	Qualifier          string // e.g. "billing" in billing.ProcessPayment()
-	EnclosingName      string
-	EnclosingKind      string
-	EnclosingScope     string
-	EnclosingSymbolID  string // computed at index time
-	FileClass          int
+	CalleeName        string
+	FilePath          string
+	Line              int
+	Col               int
+	Qualifier         string // e.g. "billing" in billing.ProcessPayment()
+	EnclosingName     string
+	EnclosingKind     string
+	EnclosingScope    string
+	EnclosingSymbolID string // computed at index time
+	FileClass         int
 }
 
 // FileImport is a per-file import binding used for caller disambiguation.
@@ -279,14 +313,19 @@ type DirectoryMap struct {
 	OutgoingCalls     []OutgoingCallEntry `json:"outgoing_calls"`
 	DefinitionCount   int                 `json:"definition_count"`
 	OutgoingCallCount int                 `json:"outgoing_call_count"`
+	// OmittedByFile counts definitions excluded by def_limit, keyed by file_path.
+	// Present when def_limit truncates; empty/nil when every definition fits.
+	OmittedByFile map[string]int `json:"omitted_by_file,omitempty"`
 }
 
 // OutgoingCallEntry is a callee invocation originating from files under a directory prefix.
+// For map_directory summaries, FilePath/Line may be empty and Count holds the aggregate.
 type OutgoingCallEntry struct {
 	CalleeName        string `json:"callee_name"`
-	FilePath          string `json:"file_path"`
-	Line              int    `json:"line"`
+	FilePath          string `json:"file_path,omitempty"`
+	Line              int    `json:"line,omitempty"`
 	EnclosingSymbolID string `json:"enclosing_symbol_id,omitempty"`
+	Count             int    `json:"count,omitempty"`
 }
 
 // CallerHit is a JSON-serializable find_callers result.

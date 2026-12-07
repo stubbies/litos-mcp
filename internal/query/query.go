@@ -115,8 +115,40 @@ func Outline(ctx context.Context, st *store.Store, coord *index.SyncCoordinator,
 	return entries, nil
 }
 
+// OutlineMany outlines multiple files, preserving request order.
+func OutlineMany(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, filePaths []string) ([][]store.OutlineEntry, error) {
+	if len(filePaths) == 0 {
+		return nil, fmt.Errorf("file_path or file_paths is required")
+	}
+	out := make([][]store.OutlineEntry, 0, len(filePaths))
+	for _, fp := range filePaths {
+		fp = strings.TrimSpace(fp)
+		if fp == "" {
+			continue
+		}
+		entries, err := Outline(ctx, st, coord, fp)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, entries)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("file_path or file_paths is required")
+	}
+	return out, nil
+}
+
+// splitReceiverMethod splits "Upstream.Available" into scope/name for call_sites lookup.
+func splitReceiverMethod(part string) (scope, name string) {
+	dot := strings.LastIndex(part, ".")
+	if dot <= 0 || dot == len(part)-1 {
+		return "", part
+	}
+	return part[:dot], part[dot+1:]
+}
+
 // MaxReadSymbols is the maximum number of symbols accepted by ReadSymbols.
-const MaxReadSymbols = 10
+const MaxReadSymbols = 20
 
 // ReadSymbolsOpts configures a batch symbol read with optional 1-hop context.
 type ReadSymbolsOpts struct {
@@ -390,7 +422,9 @@ func isAllDigits(s string) bool {
 // FindCallersOpts configures a callee caller lookup.
 type FindCallersOpts struct {
 	Name         string
+	Names        []string // batch: additional bare names
 	SymbolID     string
+	SymbolIDs    []string // batch: additional method/function symbol_ids
 	Dir          string
 	Limit        int
 	IncludeTests bool
@@ -402,10 +436,106 @@ type FindCallersResult struct {
 	Hits       []store.CallerHit
 }
 
+// FindCallersBatchResult aggregates callers for multiple callees.
+type FindCallersBatchResult struct {
+	Results []FindCallersResult
+}
+
 // ErrNoCallers indicates FindCallers found no indexed call sites for the callee.
 var ErrNoCallers = errors.New("no callers found")
 
+// FindCallersBatch resolves one or more callees (name/names and/or symbol_id/symbol_ids).
+// Method symbol_ids like file#method#Upstream.Available use the bare method name Available
+// against call_sites while Target retains scope for qualifier ranking.
+func FindCallersBatch(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, opts FindCallersOpts) (FindCallersBatchResult, error) {
+	targets := collectFindCallersTargets(opts)
+	if len(targets) == 0 {
+		return FindCallersBatchResult{}, fmt.Errorf("name or symbol_id is required")
+	}
+	out := FindCallersBatchResult{Results: make([]FindCallersResult, 0, len(targets))}
+	var sawHits bool
+	var lastEmpty FindCallersResult
+	for _, t := range targets {
+		one := opts
+		one.Name = t.name
+		one.SymbolID = t.symbolID
+		one.Names = nil
+		one.SymbolIDs = nil
+		result, err := FindCallers(ctx, st, coord, one)
+		if err != nil {
+			if errors.Is(err, ErrNoCallers) {
+				lastEmpty = result
+				out.Results = append(out.Results, result)
+				continue
+			}
+			return FindCallersBatchResult{}, err
+		}
+		sawHits = true
+		out.Results = append(out.Results, result)
+	}
+	if !sawHits {
+		_ = lastEmpty
+		return out, ErrNoCallers
+	}
+	return out, nil
+}
+
+type findCallersTarget struct {
+	name     string
+	symbolID string
+}
+
+func collectFindCallersTargets(opts FindCallersOpts) []findCallersTarget {
+	var out []findCallersTarget
+	seen := map[string]int{} // bare callee name → index in out
+	add := func(name, symbolID string) {
+		name = strings.TrimSpace(name)
+		symbolID = store.NormalizeSymbolIDInput(strings.TrimSpace(symbolID))
+		if name == "" && symbolID == "" {
+			return
+		}
+		// Resolve bare method name from symbol_id so names+symbol_ids dedupe
+		// (e.g. names:["Available"] + symbol_ids:["…#Upstream.Available"]).
+		if symbolID != "" {
+			if parsed, err := store.ParseSymbolID(symbolID); err == nil && parsed.Name != "" {
+				if name == "" || name == parsed.Name || name == parsed.Scope+"."+parsed.Name {
+					name = parsed.Name
+				}
+			}
+		}
+		if strings.Contains(name, ".") {
+			if _, bare := splitReceiverMethod(name); bare != "" {
+				name = bare
+			}
+		}
+		key := strings.ToLower(name)
+		if key == "" {
+			key = "id:" + symbolID
+		}
+		if idx, ok := seen[key]; ok {
+			if symbolID != "" && out[idx].symbolID == "" {
+				out[idx].symbolID = symbolID
+			}
+			if name != "" && out[idx].name == "" {
+				out[idx].name = name
+			}
+			return
+		}
+		seen[key] = len(out)
+		out = append(out, findCallersTarget{name: name, symbolID: symbolID})
+	}
+	add(opts.Name, opts.SymbolID)
+	for _, n := range opts.Names {
+		add(n, "")
+	}
+	for _, id := range opts.SymbolIDs {
+		add("", id)
+	}
+	return out
+}
+
 // FindCallers returns indexed call sites for a callee by exact name.
+// When SymbolID names a method (scope.Name), the bare method identifier is used for call_sites.
 func FindCallers(ctx context.Context, st *store.Store, coord *index.SyncCoordinator, opts FindCallersOpts) (FindCallersResult, error) {
 	if err := prepareQuery(ctx, coord); err != nil {
 		return FindCallersResult{}, err
@@ -423,20 +553,32 @@ func FindCallers(ctx context.Context, st *store.Store, coord *index.SyncCoordina
 		rec, err := st.GetSymbolByID(opts.SymbolID)
 		if err == nil {
 			target = &rec
-			if name == "" {
-				name = rec.Name
-			}
+			// Always prefer the indexed bare name (methods: Upstream.Available → Available).
+			name = rec.Name
 		} else if name == "" {
 			parsed, perr := store.ParseSymbolID(opts.SymbolID)
 			if perr != nil {
 				return FindCallersResult{}, perr
 			}
+			// ParseSymbolID already splits scope.Name → bare Name.
 			name = parsed.Name
 			target = &parsed
 		}
 	}
 	if name == "" {
 		return FindCallersResult{}, fmt.Errorf("name or symbol_id is required")
+	}
+	// If the agent passed a scoped display name as Name (e.g. "Upstream.Available"),
+	// reduce to the bare identifier used in call_sites.
+	if strings.Contains(name, ".") {
+		if scope, bare := splitReceiverMethod(name); bare != "" {
+			if target == nil {
+				target = &store.SymbolRecord{Name: bare, Scope: scope}
+			} else if target.Scope == "" {
+				target.Scope = scope
+			}
+			name = bare
+		}
 	}
 
 	limit := opts.Limit
@@ -508,9 +650,10 @@ func NoCallersMessage(calleeName string) string {
 
 // MapDirectoryOpts configures a directory architecture sketch query.
 type MapDirectoryOpts struct {
-	Dir       string
-	DefLimit  int
-	CallLimit int
+	Dir          string
+	DefLimit     int
+	CallLimit    int
+	IncludeTests bool // default false
 }
 
 // MapDirectory returns symbol definitions and outgoing calls under a repo-relative directory prefix.
@@ -524,7 +667,12 @@ func MapDirectory(ctx context.Context, st *store.Store, coord *index.SyncCoordin
 	}
 
 	run := func() (store.DirectoryMap, error) {
-		result, err := st.MapDirectory(opts.Dir, opts.DefLimit, opts.CallLimit)
+		result, err := st.MapDirectoryWithOptions(store.MapDirectoryOpts{
+			Dir:          opts.Dir,
+			DefLimit:     opts.DefLimit,
+			CallLimit:    opts.CallLimit,
+			IncludeTests: opts.IncludeTests,
+		})
 		if err != nil {
 			return store.DirectoryMap{}, fmt.Errorf("map directory: %w", err)
 		}

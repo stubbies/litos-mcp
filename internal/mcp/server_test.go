@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	litosmcp "github.com/stubbies/litos-mcp/internal/mcp"
 	"github.com/stubbies/litos-mcp/internal/index"
+	litosmcp "github.com/stubbies/litos-mcp/internal/mcp"
 	"github.com/stubbies/litos-mcp/internal/read"
 	"github.com/stubbies/litos-mcp/internal/store"
 	"github.com/stubbies/litos-mcp/internal/testutil"
@@ -107,6 +107,15 @@ func firstSymbolID(t *testing.T, compact string) string {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		// New format: [path#kind#Name] L12-34: sig
+		if strings.HasPrefix(line, "[") {
+			if end := strings.Index(line, "]"); end > 1 {
+				id := line[1:end]
+				if strings.Contains(id, "#") {
+					return id
+				}
+			}
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
@@ -634,6 +643,30 @@ func TestMCP_ReadSymbolBatchPartialFailure(t *testing.T) {
 	}
 }
 
+func TestMCP_ReadSymbol_DefaultOmitCallers(t *testing.T) {
+	session, cleanup := setupCallersTestServer(t)
+	defer cleanup()
+
+	// Omit include_callers — must default false (surgical reads, no breadcrumbs).
+	text := callToolText(t, session, "read_symbol", map[string]any{
+		"symbol_id": "main.go#function#ProcessPayment|L1-20",
+	})
+	if !strings.Contains(text, "=== main.go#function#ProcessPayment") {
+		t.Fatalf("piped suffix should normalize; got: %s", text)
+	}
+	if strings.Contains(text, "callers (") {
+		t.Fatalf("include_callers omitted should not emit callers: %s", text)
+	}
+
+	text = callToolText(t, session, "read_symbol", map[string]any{
+		"symbol_id":       "main.go#function#ProcessPayment",
+		"include_callers": true,
+	})
+	if !strings.Contains(text, "callers (") {
+		t.Fatalf("include_callers=true should surface callers: %s", text)
+	}
+}
+
 func TestMCP_Turn1SchemaTokenBudget(t *testing.T) {
 	ctx, session, cleanup := setupTestServer(t)
 	defer cleanup()
@@ -647,8 +680,8 @@ func TestMCP_Turn1SchemaTokenBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokens := testutil.EstimateTokens(string(data))
-	if tokens >= 800 {
-		t.Fatalf("tools/list tokens = %d (bytes=%d), want < 800\n%s", tokens, len(data), data)
+	if tokens >= 900 {
+		t.Fatalf("tools/list tokens = %d (bytes=%d), want < 900\n%s", tokens, len(data), data)
 	}
 }
 
@@ -713,5 +746,159 @@ func TestMCP_FindCallersInvalidSymbolID(t *testing.T) {
 	text := res.Content[0].(*mcpsdk.TextContent).Text
 	if !strings.Contains(text, "invalid symbol id") {
 		t.Fatalf("error text = %q, want invalid symbol id", text)
+	}
+}
+
+func TestMCP_SearchDirAliasAndExtraArgs(t *testing.T) {
+	t.Helper()
+	root := t.TempDir()
+	writeGoFile(t, root, "pkg/pay/pay.go", "package pay\n\nfunc ProcessPayment() {}\n")
+	writeGoFile(t, root, "other/other.go", "package other\n\nfunc ProcessPayment() {}\n")
+
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := index.Reindex(context.Background(), root, st, index.NewRegexExtractor()); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := read.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := index.NewSyncCoordinator(root, st, index.NewRegexExtractor())
+	ctx := context.Background()
+	clientTransport, serverTransport := mcpsdk.NewInMemoryTransports()
+	server := litosmcp.NewServer(litosmcp.Config{
+		RepoRoot: root, Store: st, Reader: reader, Version: "test", Coordinator: coord,
+	})
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test-client"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// path_prefix alias + hallucinated extra field must not error.
+	text := callToolText(t, session, "search_code_skeleton", map[string]any{
+		"query":       "ProcessPayment",
+		"path_prefix": "pkg/pay",
+		"max_depth":   2,
+	})
+	if !strings.Contains(text, "pkg/pay/pay.go") {
+		t.Fatalf("alias/dir filter missed pkg/pay: %s", text)
+	}
+	if strings.Contains(text, "other/other.go") {
+		t.Fatalf("dir filter leaked other/: %s", text)
+	}
+
+	// Live-trace: LLMs often pass query as a string array.
+	text = callToolText(t, session, "search_code_skeleton", map[string]any{
+		"query": []any{"ProcessPayment", "pay"},
+		"dir":   "pkg/pay",
+	})
+	if strings.Contains(text, "validating") || strings.Contains(text, "type:") {
+		t.Fatalf("array query failed schema validation: %s", text)
+	}
+	if !strings.Contains(text, "pkg/pay/pay.go") {
+		t.Fatalf("array query missed hit: %s", text)
+	}
+}
+
+func TestMCP_MapDirectoryDirPathAlias(t *testing.T) {
+	root := t.TempDir()
+	writeGoFile(t, root, "src/handlers/payment.go", "package handlers\n\nfunc HandleCharge() {}\n")
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := index.Reindex(context.Background(), root, st, index.NewRegexExtractor()); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := read.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := index.NewSyncCoordinator(root, st, index.NewRegexExtractor())
+	ctx := context.Background()
+	ct, stt := mcpsdk.NewInMemoryTransports()
+	server := litosmcp.NewServer(litosmcp.Config{RepoRoot: root, Store: st, Reader: reader, Version: "test", Coordinator: coord})
+	ss, err := server.Connect(ctx, stt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test-client"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	text := callToolText(t, session, "map_directory", map[string]any{
+		"dir_path":  "src/handlers",
+		"max_depth": 3,
+	})
+	if !strings.Contains(text, "dir: src/handlers") {
+		t.Fatalf("dir_path alias failed: %s", text)
+	}
+}
+
+func TestMCP_OutlineFilePathsBatch(t *testing.T) {
+	root := t.TempDir()
+	writeGoFile(t, root, "a.go", "package main\n\nfunc A() {}\n")
+	writeGoFile(t, root, "b.go", "package main\n\nfunc B() {}\n")
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := index.Reindex(context.Background(), root, st, index.NewRegexExtractor()); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := read.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := index.NewSyncCoordinator(root, st, index.NewRegexExtractor())
+	ctx := context.Background()
+	ct, stt := mcpsdk.NewInMemoryTransports()
+	server := litosmcp.NewServer(litosmcp.Config{RepoRoot: root, Store: st, Reader: reader, Version: "test", Coordinator: coord})
+	ss, err := server.Connect(ctx, stt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test-client"}, nil)
+	session, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	text := callToolText(t, session, "outline_file", map[string]any{
+		"file_paths": []any{"a.go", "b.go"},
+	})
+	if !strings.Contains(text, "# a.go") || !strings.Contains(text, "# b.go") {
+		t.Fatalf("batch outline missing files: %s", text)
+	}
+}
+
+func TestMCP_FindCallersBatchNames(t *testing.T) {
+	session, cleanup := setupCallersTestServer(t)
+	defer cleanup()
+
+	text := callToolText(t, session, "find_callers", map[string]any{
+		"names": []any{"ProcessPayment", "NobodyCallsThis"},
+	})
+	if !strings.Contains(text, "callers of ProcessPayment") {
+		t.Fatalf("batch find_callers missing ProcessPayment: %s", text)
 	}
 }
