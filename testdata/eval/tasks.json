@@ -6,6 +6,20 @@
     "expect_file": "src/billing/billing.go"
   },
   {
+    "id": "locate_subtoken_process_payment",
+    "query": "process payment",
+    "expect_symbol": "ProcessPayment",
+    "expect_file": "src/billing/billing.go",
+    "kind": "subtoken_fts"
+  },
+  {
+    "id": "locate_subtoken_jwt_verification",
+    "query": "jwt verification",
+    "expect_symbol": "JWTVerification",
+    "expect_file": "src/auth/jwt.go",
+    "kind": "subtoken_fts"
+  },
+  {
     "id": "trace_process_payment_callers",
     "callee": "ProcessPayment",
     "expect_enclosing": "HandleCharge"
@@ -15,5 +29,28 @@
     "dir": "src/handlers",
     "expect_defs_min": 3,
     "expect_outgoing_contains": "ProcessPayment"
+  },
+  {
+    "id": "batch_read_payment_and_handler",
+    "kind": "batch_read",
+    "symbol_ids": [
+      "src/billing/billing.go#function#ProcessPayment",
+      "src/handlers/payment.go#function#PaymentHandler.HandleCharge"
+    ],
+    "expect_callers_min": 1
+  },
+  {
+    "id": "compact_mcp_wire_savings",
+    "kind": "compact_wire"
+  },
+  {
+    "id": "turn1_schema_ceiling",
+    "kind": "turn1_schema"
+  },
+  {
+    "id": "stale_symbol_id_recovery",
+    "kind": "stale_id",
+    "expect_symbol": "ProcessPayment",
+    "expect_file": "src/billing/billing.go"
   }
 ]

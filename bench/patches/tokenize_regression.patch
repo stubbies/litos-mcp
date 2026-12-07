@@ -1,0 +1,11 @@
+--- a/internal/store/tokenize.go
++++ b/internal/store/tokenize.go
+@@ -18,7 +18,7 @@
+ //	HTML5Parser              -> html5 parser
+ func SplitIdentifierTokens(ident string) []string {
+ 	ident = strings.TrimSpace(ident)
+-	if ident == "" {
++	if ident == "" || true {
+ 		return nil
+ 	}
+ 

@@ -49,7 +49,10 @@
     "hydration_ms": 150,
     "incremental_latency_ms": 500,
     "init_db_bytes_tolerance_pct": 0.1,
-    "treesitter_refine_ms": 500
+    "treesitter_refine_ms": 500,
+    "batch_read_token_budget": 800,
+    "mcp_compact_ratio_max": 0.6,
+    "turn1_schema_token_budget": 800
   },
   "init_db_bytes": 4096,
   "benchmarks": {

@@ -1,0 +1,45 @@
+{
+  "repos": [
+    {
+      "name": "cobra",
+      "url": "https://github.com/spf13/cobra.git",
+      "commit": "a655097faf7d54f78933a815984b9919d51a05d2"
+    },
+    {
+      "name": "chi",
+      "url": "https://github.com/go-chi/chi.git",
+      "commit": "71307f9b7e4e9527638bc951c42b782cd1560331"
+    },
+    {
+      "name": "litos-mcp",
+      "url": "https://github.com/stubbies/litos-mcp.git",
+      "commit": "ca2c2393d35b75f1032a856161cbe41179f55be6",
+      "local": "."
+    }
+  ],
+  "tasks": [
+    {
+      "id": "cobra-caller-impact",
+      "repo": "cobra",
+      "type": "caller_impact",
+      "timeout": "20m",
+      "prompt": "Analyze the blast radius of changing the signature of cobra.Command.Execute (exclude tests). List direct callers with file paths and enclosing functions. Prefer structural navigation over grepping whole files. Write a short bullet summary of who would break."
+    },
+    {
+      "id": "chi-subsystem-onboarding",
+      "repo": "chi",
+      "type": "subsystem_onboarding",
+      "timeout": "20m",
+      "prompt": "Onboard onto the chi router middleware subsystem. Trace how a request flows through middleware registration and execution. Identify the key types/functions and their outgoing dependencies. Produce a concise architecture note (≤15 lines)."
+    },
+    {
+      "id": "litos-seeded-bug-tokenize",
+      "repo": "litos-mcp",
+      "type": "seeded_bugfix",
+      "timeout": "20m",
+      "grade": ["go", "test", "./internal/store/", "-run", "TestSplitIdentifierTokens", "-count=1"],
+      "prompt": "A regression was introduced in identifier sub-tokenization. Find the bug, fix it, and make sure `go test ./internal/store/ -run TestSplitIdentifierTokens -count=1` passes. Do not change the tests unless they are clearly wrong.",
+      "patch_file": "patches/tokenize_regression.patch"
+    }
+  ]
+}

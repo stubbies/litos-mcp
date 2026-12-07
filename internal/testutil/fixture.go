@@ -68,6 +68,9 @@ type GoldenMetrics struct {
 		IncrementalLatencyMs       int     `json:"incremental_latency_ms"`
 		InitDBBytesTolerancePct    float64 `json:"init_db_bytes_tolerance_pct"`
 		TreesitterRefineMs         int     `json:"treesitter_refine_ms"`
+		BatchReadTokenBudget       int     `json:"batch_read_token_budget"`
+		MCPCompactRatioMax         float64 `json:"mcp_compact_ratio_max"`
+		Turn1SchemaTokenBudget     int     `json:"turn1_schema_token_budget"`
 	} `json:"thresholds"`
 	InitDBBytes int64 `json:"init_db_bytes"`
 	Benchmarks struct {

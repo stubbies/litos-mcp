@@ -5,3 +5,5 @@
 /dist-linux/
 /dist-darwin/
 /release-artifacts/
+/bench/.cache/
+/bench/results/
