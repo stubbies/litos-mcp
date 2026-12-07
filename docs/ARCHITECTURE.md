@@ -129,7 +129,7 @@ Primary **README live showcase** path: Python 3 stdlib under [`benchmarks/`](../
 1. Cache/checkout Caddy (`lib/git_repo.py`); per trial hard-reset to `base_commit`, then `litos-mcp init --root`
 2. Task kinds in `benchmarks/tasks.json`: bugfix / cross-package refactor (apply fix-commit tests + `go test`), caller audit / flow trace (grade vs `ground_truth/*.json`)
 3. Adapters prepare stock vs treatment MCP + rules from `benchmarks/rules/` (canonical copy of the Cursor discovery loop / MCP `code_discovery_workflow`)
-4. Parse each CLI’s NDJSON into unified trial metrics (`lib/telemetry.py`); peak context normalized per harness (Claude: input+cache create+cache read; Cursor: input+cache write+cache read; agy: input+cache read)
+4. Parse each CLI’s NDJSON into unified trial metrics (`lib/telemetry.py`); peak context normalized per harness (Claude: `result.usage` input+cache create+cache read; Cursor: input+cache write+cache read; agy: input+cache read)
 5. Median over `--runs`; write `results/results.json`, `RESULTS.md`, optional `FALLBACK.md`; `--update-readme` rewrites only the `<!-- BENCHMARK_TABLE_* -->` block in the root README
 6. Safety: `ConfigGuard` snapshots/restores `~/.gemini/config/mcp_config.json` on every exit path; harness files quarantined before grading
 

@@ -13,8 +13,8 @@
 <!-- BENCHMARK_TABLE_START -->
 | Agent Harness | Mode | Tool Calls | Peak Context Tokens | Wall Time | Verified Pass Rate |
 |---|---|---:|---:|---:|---:|
-| Claude Code | Stock | TBD | TBD | TBD | TBD |
-| Claude Code | + Litos MCP | TBD | TBD (_% saved_) | TBD (_×_) | TBD |
+| Claude Code | Stock | 8 | 454390 | 163.7s | 100% |
+| Claude Code | + Litos MCP | 6 | 364535 (_19.8% saved_) | 76.7s (_2.14×_) | 100% |
 | Cursor CLI | Stock | TBD | TBD | TBD | TBD |
 | Cursor CLI | + Litos MCP | TBD | TBD | TBD | TBD |
 | Google Antigravity | Stock | TBD | TBD | TBD | TBD |

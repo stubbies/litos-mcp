@@ -146,7 +146,13 @@ def extract_answer_text(agent: str, path: Path) -> str:
 
 
 def parse_claude_trace(path: Path) -> TrialMetrics:
-    """Align with internal/bench/telemetry.go Claude stream-json semantics."""
+    """Align with internal/bench/telemetry.go Claude stream-json semantics.
+
+    Claude ``result.usage`` is the session total reported by the CLI (same
+    values ``run_ab.py`` prints as ``peak=``). Peak context uses
+    ``input + cache_creation + cache_read`` from that total — matching the
+    multi-harness methodology and live benchmark output.
+    """
     m = TrialMetrics()
     events = parse_ndjson_lines(path)
     seen_assistant: set[str] = set()
@@ -184,8 +190,6 @@ def parse_claude_trace(path: Path) -> TrialMetrics:
                 m.tokens.output = int(usage.get("output_tokens") or 0)
                 m.tokens.cache_write = int(usage.get("cache_creation_input_tokens") or 0)
                 m.tokens.cache_read = int(usage.get("cache_read_input_tokens") or 0)
-                # Claude result.usage is session totals; treat as both cumulative
-                # billed tokens and best-available peak estimate.
                 _apply_session_token_totals(m.tokens)
             cost = ev.get("total_cost_usd")
             if isinstance(cost, (int, float)):
